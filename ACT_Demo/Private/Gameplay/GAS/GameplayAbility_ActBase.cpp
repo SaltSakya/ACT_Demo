@@ -4,6 +4,8 @@
 #include "Gameplay/GAS/GameplayAbility_ActBase.h"
 
 #include "AbilitySystemComponent.h"
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
 #include "Gameplay/GAS/Settings/ActGameDeveloperSettings.h"
 
 UGameplayAbility_ActBase::UGameplayAbility_ActBase(const FObjectInitializer& ObjectInitializer)
@@ -20,81 +22,118 @@ void UGameplayAbility_ActBase::ActivateAbility(const FGameplayAbilitySpecHandle 
 	const FGameplayEventData* TriggerEventData)
 {
 	Super::ActivateAbility(Handle, ActorInfo, ActivationInfo, TriggerEventData);
-	
-	if (!CommitAbility(Handle, ActorInfo, ActivationInfo)) return;
+	if (!IsEndAbilityValid(Handle, ActorInfo)) return;
 
+	// Montage and GE callbacks may cancel the ability before its handles are recorded.
+	FScopedTargetListLock ActivationLock(*ActorInfo->AbilitySystemComponent.Get(), *this);
 	UAnimInstance* AnimInstance = ActorInfo->GetAnimInstance();
-
-	if (MontageToPlay != nullptr && AnimInstance != nullptr/* && AnimInstance->GetActiveMontageInstance() == nullptr*/)
+	if (!AnimInstance || !MontageToPlay || MontageToPlay->SlotAnimTracks.IsEmpty() ||
+		!CommitCheck(Handle, ActorInfo, ActivationInfo))
 	{
-		// 应用贯穿动画全城的GE
-		ApplyAbilityEffects(Handle, ActorInfo);
-
-		// 播放蒙太奇
-		AnimInstance->StopSlotAnimation(0, MontageToPlay->SlotAnimTracks[0].SlotName);
-		float const Duration = AnimInstance->Montage_Play(MontageToPlay, PlayRate);
-
-		// 绑定蒙太奇结束回调
-		FOnMontageEnded EndDelegate;
-		EndDelegate.BindUObject(this, &UGameplayAbility_ActBase::OnMontageEnded);
-		AnimInstance->Montage_SetEndDelegate(EndDelegate, MontageToPlay);
-		
-		// 绑定蒙太奇状态回调
-		AnimInstance->OnPlayMontageNotifyBegin.AddDynamic(this, &UGameplayAbility_ActBase::OnNotifyBeginReceived);
-		AnimInstance->OnPlayMontageNotifyEnd.AddDynamic(this, &UGameplayAbility_ActBase::OnNotifyEndReceived);
-
-		// 片段跳转
-		if (SectionName != NAME_None)
-		{
-			AnimInstance->Montage_JumpToSection(SectionName);
-		}
+		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+		return;
 	}
-	else
+
+	AnimInstance->StopSlotAnimation(0, MontageToPlay->SlotAnimTracks[0].SlotName);
+	if (AnimInstance->Montage_Play(MontageToPlay, PlayRate) <= 0.f)
 	{
-		EndAbility(Handle, ActorInfo, ActivationInfo, true, false);
+		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+		return;
 	}
+
+	FAnimMontageInstance* MontageInstance = AnimInstance->GetActiveInstanceForMontage(MontageToPlay);
+	if (!MontageInstance)
+	{
+		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+		return;
+	}
+
+	BoundAnimInstance = AnimInstance;
+	MontageInstanceID = MontageInstance->GetInstanceID();
+	MontageInstance->OnMontageEnded.BindUObject(this, &UGameplayAbility_ActBase::OnMontageEnded, MontageInstanceID);
+	if (!CommitAbility(Handle, ActorInfo, ActivationInfo))
+	{
+		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+		return;
+	}
+
+	AnimInstance->OnPlayMontageNotifyBegin.AddDynamic(this, &UGameplayAbility_ActBase::OnNotifyBeginReceived);
+	AnimInstance->OnPlayMontageNotifyEnd.AddDynamic(this, &UGameplayAbility_ActBase::OnNotifyEndReceived);
+
+	if (SectionName != NAME_None)
+	{
+		AnimInstance->Montage_JumpToSection(SectionName, MontageToPlay);
+	}
+	ApplyAbilityEffects(Handle, ActorInfo);
 }
 
 void UGameplayAbility_ActBase::EndAbility(const FGameplayAbilitySpecHandle Handle,
 	const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo,
 	bool bReplicateEndAbility, bool bWasCancelled)
 {
-	UAnimInstance* AnimInstance = ActorInfo->GetAnimInstance();
-	if (AnimInstance->Montage_IsPlaying(MontageToPlay))
-		AnimInstance->Montage_Stop(0.25, MontageToPlay);
-	
-	// 移除所有应用的GE
-	if (UAbilitySystemComponent* const AbilitySystemComponent = ActorInfo->AbilitySystemComponent.Get())
+	if (!IsEndAbilityValid(Handle, ActorInfo)) return;
+	if (ScopeLockCount > 0)
 	{
-		// 移除技能GE
-		for (FActiveGameplayEffectHandle EffectHandle : AppliedEffects)
+		WaitingToExecute.Add(FPostLockDelegate::CreateUObject(this, &UGameplayAbility_ActBase::EndAbility,
+			Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled));
+		return;
+	}
+
+	{
+		// Removing a window effect can synchronously activate the next action.
+		TGuardValue<bool> EndingGuard(bIsAbilityEnding, true);
+		ReleaseMontageAndEffects(*ActorInfo->AbilitySystemComponent.Get());
+	}
+	Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
+}
+
+void UGameplayAbility_ActBase::ReleaseMontageAndEffects(UAbilitySystemComponent& AbilitySystemComponent)
+{
+	if (UAnimInstance* AnimInstance = BoundAnimInstance.Get())
+	{
+		AnimInstance->OnPlayMontageNotifyBegin.RemoveDynamic(this, &UGameplayAbility_ActBase::OnNotifyBeginReceived);
+		AnimInstance->OnPlayMontageNotifyEnd.RemoveDynamic(this, &UGameplayAbility_ActBase::OnNotifyEndReceived);
+		if (FAnimMontageInstance* MontageInstance = AnimInstance->GetMontageInstanceForID(MontageInstanceID))
 		{
-			AbilitySystemComponent->RemoveActiveGameplayEffect(EffectHandle);
-		}
-		
-		// 移除通知添加的GE
-		for (auto& NotifyEffectPair : NotifyAppliedEffects)
-		{
-			AbilitySystemComponent->RemoveActiveGameplayEffect(NotifyEffectPair.Value);
+			if (MontageInstance->OnMontageEnded.IsBoundToObject(this))
+			{
+				MontageInstance->OnMontageEnded.Unbind();
+			}
+			if (MontageInstance->IsActive())
+			{
+				AnimInstance->Montage_Stop(0.25f, MontageInstance->Montage);
+			}
 		}
 	}
-	
-	Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
+	BoundAnimInstance.Reset();
+	MontageInstanceID = INDEX_NONE;
+
+	for (FActiveGameplayEffectHandle EffectHandle : AppliedEffects)
+	{
+		AbilitySystemComponent.RemoveActiveGameplayEffect(EffectHandle);
+	}
+	AppliedEffects.Reset();
+	for (const auto& NotifyEffectPair : NotifyAppliedEffects)
+	{
+		AbilitySystemComponent.RemoveActiveGameplayEffect(NotifyEffectPair.Value);
+	}
+	NotifyAppliedEffects.Reset();
 }
 
 void UGameplayAbility_ActBase::OnNotifyBeginReceived(FName NotifyName,
 	const FBranchingPointNotifyPayload& BranchingPointNotifyPayload)
 {
-	if (GlobalNotify2GE == nullptr) return;
+	if (MontageInstanceID == INDEX_NONE || BranchingPointNotifyPayload.MontageInstanceID != MontageInstanceID || !GlobalNotify2GE) return;
 
 	// 查找通知对应的GE
 	FNotifyGameplayEffectRow* NotifyRow = GlobalNotify2GE->FindRow<FNotifyGameplayEffectRow>(NotifyName, TEXT("OnNotifyBeginReceived"));
-	if (NotifyRow == nullptr) return;
+	if (!NotifyRow || !NotifyRow->GameplayEffect) return;
 
 	// 应用GE
 	UAbilitySystemComponent* const AbilitySystemComponent = CurrentActorInfo->AbilitySystemComponent.Get();
 	if (AbilitySystemComponent)
 	{
+		FScopedTargetListLock EffectLock(*AbilitySystemComponent, *this);
 		FActiveGameplayEffectHandle EffectHandle = AbilitySystemComponent->ApplyGameplayEffectToSelf(NotifyRow->GameplayEffect->GetDefaultObject<UGameplayEffect>(), 1.f, MakeEffectContext(CurrentSpecHandle, CurrentActorInfo));
 		if (EffectHandle.IsValid())
 		{
@@ -106,14 +145,16 @@ void UGameplayAbility_ActBase::OnNotifyBeginReceived(FName NotifyName,
 void UGameplayAbility_ActBase::OnNotifyEndReceived(FName NotifyName,
 	const FBranchingPointNotifyPayload& BranchingPointNotifyPayload)
 {
+	if (MontageInstanceID == INDEX_NONE || BranchingPointNotifyPayload.MontageInstanceID != MontageInstanceID) return;
 	// 移除GE
 	UAbilitySystemComponent* const AbilitySystemComponent = CurrentActorInfo->AbilitySystemComponent.Get();
 	if (AbilitySystemComponent)
 	{
 		if (FActiveGameplayEffectHandle* EffectHandlePtr = NotifyAppliedEffects.Find(NotifyName))
 		{
-			AbilitySystemComponent->RemoveActiveGameplayEffect(*EffectHandlePtr);
-			NotifyAppliedEffects.Remove(NotifyName);
+			const FActiveGameplayEffectHandle EffectHandle = *EffectHandlePtr;
+			NotifyAppliedEffects.RemoveSingle(NotifyName, EffectHandle);
+			AbilitySystemComponent->RemoveActiveGameplayEffect(EffectHandle);
 		}
 	}
 }
@@ -136,9 +177,12 @@ void UGameplayAbility_ActBase::ApplyAbilityEffects(const FGameplayAbilitySpecHan
 	}
 }
 
-void UGameplayAbility_ActBase::OnMontageEnded(UAnimMontage* Montage, bool bInterrupted)
+void UGameplayAbility_ActBase::OnMontageEnded(UAnimMontage* Montage, bool bInterrupted, int32 EndedInstanceID)
 {
-	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, bInterrupted);
+	if (EndedInstanceID == MontageInstanceID)
+	{
+		EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, bInterrupted);
+	}
 }
 
 bool UGameplayAbility_ActBase::LoadNotify2GEDataTable()

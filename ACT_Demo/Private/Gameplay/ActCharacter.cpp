@@ -390,7 +390,7 @@ bool AActCharacter::CheckMovementRequirementSatisfied(const EActGameMovementInpu
 	case EActGameMovementInputRequirement::Forward:
 		return CharacterForwardXY.Dot(MovementInputXY) > 0.5f;
 	case EActGameMovementInputRequirement::Backward:
-		return CharacterForwardXY.Dot(MovementInputXY) > 0.5f;
+		return CharacterForwardXY.Dot(MovementInputXY) < -0.5f;
 	case EActGameMovementInputRequirement::Left:
 		return CharacterRightXY.Dot(MovementInputXY) <= -0.5f;
 	case EActGameMovementInputRequirement::Right:

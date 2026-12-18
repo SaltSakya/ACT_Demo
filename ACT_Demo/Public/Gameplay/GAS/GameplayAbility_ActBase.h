@@ -44,7 +44,7 @@ public:
 	UDataTable* GlobalNotify2GE = nullptr;
 	
 	TArray<FActiveGameplayEffectHandle>	AppliedEffects;
-	TMap<FName, FActiveGameplayEffectHandle>	NotifyAppliedEffects;
+	TMultiMap<FName, FActiveGameplayEffectHandle> NotifyAppliedEffects;
 	
 protected:
 	virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
@@ -55,7 +55,11 @@ protected:
 	void OnNotifyEndReceived(FName NotifyName, const FBranchingPointNotifyPayload& BranchingPointNotifyPayload);
 	
 private:
+	TWeakObjectPtr<UAnimInstance> BoundAnimInstance;
+	int32 MontageInstanceID = INDEX_NONE;
+
+	void ReleaseMontageAndEffects(UAbilitySystemComponent& AbilitySystemComponent);
 	void ApplyAbilityEffects(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo);
-	void OnMontageEnded(UAnimMontage* Montage, bool bInterrupted);
+	void OnMontageEnded(UAnimMontage* Montage, bool bInterrupted, int32 EndedInstanceID);
 	bool LoadNotify2GEDataTable();
 };
