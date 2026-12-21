@@ -11,6 +11,7 @@
 #include "Components/CapsuleComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/SpringArmComponent.h"
+#include "Gameplay/LockOn/ActLockOnComponent.h"
 
 // Sets default values
 AActCharacter::AActCharacter()
@@ -26,7 +27,7 @@ AActCharacter::AActCharacter()
 	GetCharacterMovement()->MaxWalkSpeed = 400.0f;
 
 	// create the camera boom
-	CameraBoom = CreateDefaultSubobject<USpringArmComponent>(TEXT("弹簧臂"));
+	CameraBoom = CreateDefaultSubobject<USpringArmComponent>(TEXT("SpringArm"));
 	CameraBoom->SetupAttachment(RootComponent);
 
 	CameraBoom->TargetArmLength = 200.0f;
@@ -35,15 +36,16 @@ AActCharacter::AActCharacter()
 	CameraBoom->bEnableCameraRotationLag = true;
 
 	// create the orbiting camera
-	FollowCamera = CreateDefaultSubobject<UCameraComponent>(TEXT("摄像机"));
+	FollowCamera = CreateDefaultSubobject<UCameraComponent>(TEXT("Camera"));
 	FollowCamera->SetupAttachment(CameraBoom, USpringArmComponent::SocketName);
 	FollowCamera->bUsePawnControlRotation = false;
+	LockOnComponent = CreateDefaultSubobject<UActLockOnComponent>(TEXT("LockOnComponent"));
 	
 	// Motion Warping
-	MotionWarpingComponent = CreateDefaultSubobject<UMotionWarpingComponent>(TEXT("运动扭曲组件"));
+	MotionWarpingComponent = CreateDefaultSubobject<UMotionWarpingComponent>(TEXT("MotionWarpingComponent"));
 	
 	// ASC
-	AbilitySystemComponent = CreateDefaultSubobject<UAbilitySystemComponent>(TEXT("能力系统组件"));
+	AbilitySystemComponent = CreateDefaultSubobject<UAbilitySystemComponent>(TEXT("AbilitySystemComponent"));
 	AbilitySystemComponent->RegisterGameplayTagEvent(InputCollectingTag, EGameplayTagEventType::NewOrRemoved).AddUObject(this, &AActCharacter::OnInputCollectingStateChanged);
 
 	// set the player tag
@@ -54,8 +56,14 @@ AActCharacter::AActCharacter()
 // Called when the game starts or when spawned
 void AActCharacter::BeginPlay()
 {
+	LockOnComponent->InitializeRig(FollowCamera, CameraBoom);
 	Super::BeginPlay();
-	
+}
+
+void AActCharacter::UnPossessed()
+{
+	LockOnComponent->ClearLock();
+	Super::UnPossessed();
 }
 
 // Called every frame
@@ -74,21 +82,52 @@ void AActCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCompon
 	if (UEnhancedInputComponent* EnhancedInputComponent = Cast<UEnhancedInputComponent>(PlayerInputComponent))
 	{
 		// 移动
-		EnhancedInputComponent->BindAction(MoveAction, ETriggerEvent::Triggered, this, &AActCharacter::Move);
+		if (MoveAction)
+		{
+			EnhancedInputComponent->BindAction(MoveAction, ETriggerEvent::Triggered, this, &AActCharacter::Move);
+		}
 
 		// 视角
-		EnhancedInputComponent->BindAction(ViewAction, ETriggerEvent::Triggered, this, &AActCharacter::Look);
+		if (ViewAction)
+		{
+			EnhancedInputComponent->BindAction(ViewAction, ETriggerEvent::Triggered, this, &AActCharacter::Look);
+		}
+		if (GamepadViewAction)
+		{
+			EnhancedInputComponent->BindAction(GamepadViewAction, ETriggerEvent::Triggered, this, &AActCharacter::LookWithGamepad);
+			EnhancedInputComponent->BindAction(GamepadViewAction, ETriggerEvent::Completed, this, &AActCharacter::LookWithGamepad);
+			EnhancedInputComponent->BindAction(GamepadViewAction, ETriggerEvent::Canceled, this, &AActCharacter::LookWithGamepad);
+		}
+		if (LockOnAction)
+		{
+			EnhancedInputComponent->BindAction(LockOnAction, ETriggerEvent::Started, LockOnComponent.Get(), &UActLockOnComponent::ToggleLock);
+		}
 
 		// 攻击
-		EnhancedInputComponent->BindAction(CommonAttackAction, ETriggerEvent::Started, this, &AActCharacter::OnCommonAttackPressed);
-		EnhancedInputComponent->BindAction(SpecialAttackAction, ETriggerEvent::Started, this, &AActCharacter::OnSpecialAttackPressed);
+		if (CommonAttackAction)
+		{
+			EnhancedInputComponent->BindAction(CommonAttackAction, ETriggerEvent::Started, this, &AActCharacter::OnCommonAttackPressed);
+		}
+		if (SpecialAttackAction)
+		{
+			EnhancedInputComponent->BindAction(SpecialAttackAction, ETriggerEvent::Started, this, &AActCharacter::OnSpecialAttackPressed);
+		}
 
 		// 动作
-		EnhancedInputComponent->BindAction(JumpAction, ETriggerEvent::Started, this, &AActCharacter::OnJumpPressed);
-		EnhancedInputComponent->BindAction(DodgeAction, ETriggerEvent::Started, this, &AActCharacter::OnDodgePressed);
-		EnhancedInputComponent->BindAction(DefenceAction, ETriggerEvent::Started, this, &AActCharacter::OnDefencePressed);
-		EnhancedInputComponent->BindAction(DefenceAction, ETriggerEvent::Ongoing, this, &AActCharacter::OnDefenceTriggered);
-		EnhancedInputComponent->BindAction(DefenceAction, ETriggerEvent::Completed, this, &AActCharacter::OnDefenceReleased);
+		if (JumpAction)
+		{
+			EnhancedInputComponent->BindAction(JumpAction, ETriggerEvent::Started, this, &AActCharacter::OnJumpPressed);
+		}
+		if (DodgeAction)
+		{
+			EnhancedInputComponent->BindAction(DodgeAction, ETriggerEvent::Started, this, &AActCharacter::OnDodgePressed);
+		}
+		if (DefenceAction)
+		{
+			EnhancedInputComponent->BindAction(DefenceAction, ETriggerEvent::Started, this, &AActCharacter::OnDefencePressed);
+			EnhancedInputComponent->BindAction(DefenceAction, ETriggerEvent::Ongoing, this, &AActCharacter::OnDefenceTriggered);
+			EnhancedInputComponent->BindAction(DefenceAction, ETriggerEvent::Completed, this, &AActCharacter::OnDefenceReleased);
+		}
 	}
 }
 
@@ -106,7 +145,15 @@ void AActCharacter::Look(const FInputActionValue& Value)
 	const FVector2D LookAxisVector = Value.Get<FVector2D>();
 
 	// route the input
-	DoLook(LookAxisVector.X, LookAxisVector.Y);
+	if (!LockOnComponent->HandleLook(LookAxisVector, false))
+		DoLook(LookAxisVector.X, LookAxisVector.Y);
+}
+
+void AActCharacter::LookWithGamepad(const FInputActionValue& Value)
+{
+	const FVector2D Axis = Value.Get<FVector2D>();
+	if (!LockOnComponent->HandleLook(Axis, true))
+		DoLook(Axis.X, Axis.Y);
 }
 
 void AActCharacter::OnCommonAttackPressed()
@@ -145,13 +192,12 @@ void AActCharacter::OnDefenceReleased()
 	DoDefence(IE_Released);
 }
 
-
 void AActCharacter::DoMove(const float Right, const float Forward)
 {
 	if (GetController() != nullptr)
 	{
 		// find out which way is forward
-		const FRotator Rotation = GetController()->GetControlRotation();
+		const FRotator Rotation = LockOnComponent->GetLockedPoint() ? FollowCamera->GetComponentRotation() : GetController()->GetControlRotation();
 		const FRotator YawRotation(0, Rotation.Yaw, 0);
 
 		// get forward vector
@@ -178,6 +224,7 @@ void AActCharacter::DoMove(const float Right, const float Forward)
 
 void AActCharacter::DoLook(const float Yaw, const float Pitch)
 {
+	//if (LockOn->HandleLook(FVector2D(Yaw, Pitch), false)) return;
 	if (GetController() != nullptr)
 	{
 		// add yaw and pitch input to controller

@@ -8,6 +8,7 @@
 #include "ActCharacter.generated.h"
 
 class UMotionWarpingComponent;
+class UActLockOnComponent;
 struct FInputActionValue;
 class UInputAction;
 class UCameraComponent;
@@ -72,18 +73,21 @@ class ACT_DEMO_API AActCharacter : public ACharacter
 	GENERATED_BODY()
 	
 	/** Camera boom positioning the camera behind the character */
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true"))
-	USpringArmComponent* CameraBoom;
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true", DisplayName="弹簧臂"))
+	TObjectPtr<USpringArmComponent> CameraBoom;
 
 	/** Follow camera */
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true"))
-	UCameraComponent* FollowCamera;
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true", DisplayName="摄像机"))
+	TObjectPtr<UCameraComponent> FollowCamera;
 	
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true"))
-	UMotionWarpingComponent* MotionWarpingComponent;
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true", DisplayName="运动扭曲组件"))
+	TObjectPtr<UMotionWarpingComponent> MotionWarpingComponent;
 	
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true"))
-	UAbilitySystemComponent* AbilitySystemComponent;
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true", DisplayName="技能系统组件"))
+	TObjectPtr<UAbilitySystemComponent> AbilitySystemComponent;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta=(AllowPrivateAccess="true", DisplayName="锁定组件"))
+	TObjectPtr<UActLockOnComponent> LockOnComponent;
 	
 protected:
 	/** 移动输入操作 */
@@ -93,6 +97,12 @@ protected:
 	/** 视角输入操作 */
 	UPROPERTY(EditAnywhere, Category ="Input")
 	UInputAction* ViewAction;
+
+	UPROPERTY(EditDefaultsOnly, Category="Input")
+	TObjectPtr<UInputAction> GamepadViewAction;
+
+	UPROPERTY(EditDefaultsOnly, Category="Input")
+	TObjectPtr<UInputAction> LockOnAction;
 
 	/** 普通攻击输入操作 */
 	UPROPERTY(EditAnywhere, Category ="Input")
@@ -120,6 +130,7 @@ public:
 	
 	// Called when the game starts or when spawned
 	virtual void BeginPlay() override;
+	virtual void UnPossessed() override;
 
 public:	
 	// Called every frame
@@ -134,6 +145,7 @@ protected:
 
 	/** Called for looking input */
 	void Look(const FInputActionValue& Value);
+	void LookWithGamepad(const FInputActionValue& Value);
 	
 	void OnCommonAttackPressed();
 	void OnSpecialAttackPressed();
