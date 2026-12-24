@@ -25,12 +25,14 @@ void UActLockOnComponent::InitializeRig(UCameraComponent* InCamera, USpringArmCo
 	Character = CastChecked<AActCharacter>(GetOwner());
 	Camera = InCamera;
 	Boom = InBoom;
+	// 先让移动组件更新角色位置，再计算锁定朝向，最后由弹簧臂使用本帧的控制旋转。
 	AddTickPrerequisiteComponent(Character->GetCharacterMovement());
 	Boom->AddTickPrerequisiteComponent(this);
 }
 
 bool UActLockOnComponent::HasSightTo(const USceneComponent& Point) const
 {
+	// 视线从实际相机位置出发。忽略玩家和目标自身，避免胶囊或目标网格挡住位于身体内部的锁定点。
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(ActLockSight), false, Character);
 	Params.AddIgnoredActor(Point.GetOwner());
 	return !GetWorld()->LineTraceTestByChannel(Camera->GetComponentLocation(), Point.GetComponentLocation(),
@@ -46,6 +48,7 @@ UActLockOnComponent::FCandidate UActLockOnComponent::FindCandidate(int32 Directi
 
 	const FIntRect Rect = View.GetConstrainedViewRect();
 	const FMatrix Matrix = View.ComputeViewProjectionMatrix();
+	// 默认以本地玩家视口中心为基准。左右切点时改用当前锁定点的屏幕位置，镜头尚在过渡时也按画面方向判断。
 	FVector2D Origin = FVector2D(Rect.Min) + FVector2D(Rect.Size()) * 0.5;
 	if (Direction && (!LockedPoint.IsValid() ||
 		!FSceneView::ProjectWorldToScreen(LockedPoint->GetComponentLocation(), Rect, Matrix, Origin))) return {};
@@ -61,6 +64,7 @@ UActLockOnComponent::FCandidate UActLockOnComponent::FindCandidate(int32 Directi
 			Screen.X < Rect.Min.X || Screen.X >= Rect.Max.X || Screen.Y < Rect.Min.Y || Screen.Y >= Rect.Max.Y) return;
 		const FVector2D Delta = Screen - Origin;
 		if (Direction && (Point == LockedPoint.Get() || Direction * Delta.X <= 0.0)) return;
+		// 用二维屏幕距离排序。只有可能胜过当前最佳点的候选才需要做遮挡检测。
 		const double Score = Delta.SizeSquared();
 		if (Score < BestScore && HasSightTo(*Point))
 		{
@@ -69,13 +73,14 @@ UActLockOnComponent::FCandidate UActLockOnComponent::FindCandidate(int32 Directi
 		}
 	};
 
-	// Acquisition is event-driven. Only the current point is validated every frame.
+	// 只在选点或接锁时枚举目标。跟踪期间每帧只检查当前锁定点。
 	for (TObjectIterator<UActLockTargetComponent> It; It; ++It)
 	{
 		UActLockTargetComponent* Target = *It;
 		if (!Target->IsRegistered() || Target->GetWorld() != GetWorld() || !Target->IsTargetable()) continue;
 		AActor* Owner = Target->GetOwner();
 		if (!IsValid(Owner) || Owner == Character || Owner == Excluded || Owner->IsActorBeingDestroyed()) continue;
+		// 有显式部位时逐点参与筛选。未配置部位的目标使用目标组件自身的位置。
 		TInlineComponentArray<UActLockPointComponent*> Points(Owner);
 		if (Points.IsEmpty()) Consider(Target, Target);
 		for (UActLockPointComponent* Point : Points)
@@ -112,6 +117,7 @@ void UActLockOnComponent::Select(const FCandidate& Candidate)
 	if (LockedTarget.IsValid()) LockedTarget->OnLocksBroken.RemoveAll(this);
 	if (!bTracking)
 	{
+		// 锁定期间由 Tick 让角色面向目标，暂时关闭会同时写入角色朝向的移动和控制器设置。
 		UCharacterMovementComponent* Movement = Character->GetCharacterMovement();
 		bSavedOrientToMovement = Movement->bOrientRotationToMovement;
 		bSavedUseDesiredRotation = Movement->bUseControllerDesiredRotation;
@@ -120,7 +126,7 @@ void UActLockOnComponent::Select(const FCandidate& Candidate)
 		Movement->bUseControllerDesiredRotation = false;
 		Character->bUseControllerRotationYaw = false;
 
-		// Put the pivot above the character and remove the free-camera shoulder offset.
+		// 复位途中再次锁定时沿用最初的自由镜头快照，避免把插值到一半的位置当作下次解锁的终点。
 		if (!bRestoringCamera)
 		{
 			SavedSocketOffset = Boom->SocketOffset;
@@ -177,6 +183,7 @@ void UActLockOnComponent::ClearLock()
 
 void UActLockOnComponent::OnTargetLost()
 {
+	// ClearLock 会清空当前目标，先记下原 Actor，供下一次搜索排除其全部锁定点。
 	TWeakObjectPtr<AActor> Previous = LockedTarget.IsValid() ? LockedTarget->GetOwner() : nullptr;
 	ClearLock();
 	LostActor = Previous;
@@ -200,6 +207,7 @@ void UActLockOnComponent::ResetGestures()
 
 bool UActLockOnComponent::HandleLook(const FVector2D& Look, bool bGamepad)
 {
+	// 自由视角下也记录摇杆是否已越过阈值，这样按住摇杆进入锁定时不会额外切一次目标。
 	const bool bStickGesture = bGamepad && !bStickLatched && FMath::Abs(Look.X) >= StickSwitchThreshold;
 	if (bGamepad)
 	{
@@ -216,13 +224,14 @@ bool UActLockOnComponent::HandleLook(const FVector2D& Look, bool bGamepad)
 			FVector2D Scale(1, 1);
 			if (GetDefault<UInputSettings>()->bEnableLegacyInputScales)
 			{
-				// Match AddControllerYaw/PitchInput in the project's free camera.
+				// 沿用自由视角的控制器轴缩放，使锁定前后的输入方向一致。
 				PRAGMA_DISABLE_DEPRECATION_WARNINGS
 				Scale = FVector2D(PC->GetDeprecatedInputYawScale(), PC->GetDeprecatedInputPitchScale());
 				PRAGMA_ENABLE_DEPRECATION_WARNINGS
 			}
 			if (bGamepad)
 			{
+				// 鼠标输入是本帧的位移量。摇杆给出持续偏转量，保留轴方向，并用角速度乘帧时间换算为本帧角度。
 				Scale = FVector2D(FMath::Sign(Scale.X), FMath::Sign(Scale.Y)) * StickDegreesPerSecond * GetWorld()->GetDeltaSeconds();
 			}
 			LookOffset.X = FMath::Clamp(LookOffset.X + Look.X * Scale.X, -MaxLookOffset.X, MaxLookOffset.X);
@@ -239,7 +248,7 @@ bool UActLockOnComponent::HandleLook(const FVector2D& Look, bool bGamepad)
 	else if (!FMath::IsNearlyZero(Look.X))
 	{
 		const double Now = GetWorld()->GetTimeSeconds();
-		// Accumulate one horizontal stroke across frames. Discard jitter, reversals and cooldown input.
+		// 停顿超过 0.12 秒或移动反向时开始新的横移。冷却期间的输入不计入下一次切点。
 		if (Now - LastMouseMove > 0.12 || MouseTravel * Look.X < 0) MouseTravel = 0.f;
 		LastMouseMove = Now;
 		if (Now - LastMouseSwitch >= MouseSwitchInterval)
@@ -261,6 +270,7 @@ void UActLockOnComponent::UpdateCameraOffsets(float DeltaTime)
 	const FVector Target = bTracking ? SavedTargetOffset + FVector::UpVector * LockCameraHeight : SavedTargetOffset;
 	Boom->SocketOffset = FMath::VInterpTo(Boom->SocketOffset, Socket, DeltaTime, CameraSpeed);
 	Boom->TargetOffset = FMath::VInterpTo(Boom->TargetOffset, Target, DeltaTime, CameraSpeed);
+	// 插值进入容差后写回精确快照，否则微小残差会让复位状态和 Tick 持续下去。
 	if (bRestoringCamera && Boom->SocketOffset.Equals(Socket, 0.05) && Boom->TargetOffset.Equals(Target, 0.05))
 	{
 		Boom->SocketOffset = Socket;
@@ -275,6 +285,7 @@ void UActLockOnComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	if (!Character || !Character->IsLocallyControlled() || !Cast<APlayerController>(Character->GetController()))
 	{
 		ClearLock();
+		// 失去本地控制后即将停用 Tick。取插值速度的倒数作为步长，本次直接完成偏移复位。
 		if (bRestoringCamera) UpdateCameraOffsets(1.f / CameraSpeed);
 		SetComponentTickEnabled(false);
 		return;
@@ -300,6 +311,7 @@ void UActLockOnComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 
 	const FVector Location = LockedPoint->GetComponentLocation();
 	const FVector ToPoint = Location - Character->GetActorLocation();
+	// 维持锁定只检查距离和遮挡。A 模式下玩家可以临时转开镜头，目标离开屏幕也能继续跟踪。
 	if (ToPoint.SizeSquared() > FMath::Square(LockRange))
 	{
 		OnTargetLost();
@@ -313,6 +325,7 @@ void UActLockOnComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	}
 
 	Marker->SetWorldLocation(Location);
+	// 角色只在水平面上面向目标。镜头单独从弹簧臂枢轴瞄准锁定点，以便跟踪不同高度的部位。
 	const FVector FlatDirection(ToPoint.X, ToPoint.Y, 0);
 	if (!FlatDirection.IsNearlyZero()) Character->SetActorRotation(FlatDirection.Rotation());
 	if (!bLookThisFrame) LookOffset = FMath::Vector2DInterpTo(LookOffset, FVector2D::ZeroVector, DeltaTime, ReturnSpeed);
@@ -322,6 +335,7 @@ void UActLockOnComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	Aim.Yaw += LookOffset.X;
 	Aim.Pitch = FMath::Clamp(Aim.Pitch + LookOffset.Y, -85.0, 85.0);
 	AController* Controller = Character->GetController();
+	// A、C 模式都通过控制旋转驱动弹簧臂，A 的临时视角偏移已叠加到 Aim。
 	Controller->SetControlRotation(FMath::RInterpTo(Controller->GetControlRotation(), Aim, DeltaTime, CameraSpeed));
 }
 
