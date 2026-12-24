@@ -1,7 +1,6 @@
 #include "Gameplay/LockOn/ActLockOnComponent.h"
 
 #include "Camera/CameraComponent.h"
-#include "Components/WidgetComponent.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/LocalPlayer.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -9,15 +8,18 @@
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/SpringArmComponent.h"
 #include "Gameplay/ActCharacter.h"
+#include "Gameplay/LockOn/ActLockMarkerWidget.h"
 #include "Gameplay/LockOn/ActLockTargetComponent.h"
 #include "SceneView.h"
+#include "UObject/ConstructorHelpers.h"
 #include "UObject/UObjectIterator.h"
-#include "Widgets/Text/STextBlock.h"
 
 UActLockOnComponent::UActLockOnComponent()
 {
 	PrimaryComponentTick.bCanEverTick = true;
 	PrimaryComponentTick.bStartWithTickEnabled = false;
+	static ConstructorHelpers::FClassFinder<UActLockMarkerWidget> DefaultMarker(TEXT("/Game/MyTest/UI/WBP_LockMarker"));
+	MarkerWidgetClass = DefaultMarker.Class;
 }
 
 void UActLockOnComponent::InitializeRig(UCameraComponent* InCamera, USpringArmComponent* InBoom)
@@ -144,20 +146,62 @@ void UActLockOnComponent::Select(const FCandidate& Candidate)
 	OccludedFor = 0.f;
 	SetComponentTickEnabled(true);
 
+	ShowMarker(Candidate.Point);
+}
+
+void UActLockOnComponent::ShowMarker(USceneComponent* Point)
+{
+	if (!MarkerWidgetClass) return;
+	APlayerController* PC = CastChecked<APlayerController>(Character->GetController());
 	if (!Marker)
 	{
+		MarkerWidget = CreateWidget<UActLockMarkerWidget>(PC, MarkerWidgetClass);
+		if (!MarkerWidget) return;
+
 		Marker = NewObject<UWidgetComponent>(Character);
-		Marker->SetWidgetSpace(EWidgetSpace::Screen);
+		Marker->SetWidgetSpace(MarkerSpace);
+		Marker->SetOwnerPlayer(PC->GetLocalPlayer());
 		Marker->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		Marker->SetDrawAtDesiredSize(true);
-		Marker->SetSlateWidget(SNew(STextBlock).Text(FText::FromString(TEXT("◇")))
-			.Visibility(EVisibility::HitTestInvisible).ColorAndOpacity(FLinearColor::White)
-			.ShadowColorAndOpacity(FLinearColor::Black).ShadowOffset(FVector2D(1, 1)));
+		Marker->SetGenerateOverlapEvents(false);
+		Marker->SetDrawAtDesiredSize(bMarkerDrawAtDesiredSize);
+		Marker->SetDrawSize(FVector2D(MarkerDrawSize));
+		if (MarkerSpace == EWidgetSpace::World)
+		{
+			Marker->SetOnlyOwnerSee(true);
+			Marker->SetCastShadow(false);
+			Marker->SetBlendMode(EWidgetBlendMode::Transparent);
+			Marker->SetWorldScale3D(FVector(MarkerScale));
+		}
+		else
+		{
+			// 屏幕空间使用视口布局，组件的世界缩放不会改变图标大小。
+			MarkerWidget->SetRenderScale(MarkerWidget->GetRenderTransform().Scale * MarkerScale);
+		}
 		Marker->RegisterComponent();
+		Marker->SetWidget(MarkerWidget);
 	}
-	Marker->SetOwnerPlayer(CastChecked<APlayerController>(Character->GetController())->GetLocalPlayer());
-	Marker->SetWorldLocation(Candidate.Point->GetComponentLocation());
+	if (MarkerWidget->GetOwningPlayer() != PC)
+	{
+		Marker->SetOwnerPlayer(PC->GetLocalPlayer());
+		MarkerWidget->SetOwningPlayer(PC);
+	}
+	UpdateMarkerTransform(Point->GetComponentLocation());
 	Marker->SetVisibility(true);
+	MarkerWidget->SetLockTarget(Point);
+}
+
+void UActLockOnComponent::UpdateMarkerTransform(const FVector& PointLocation)
+{
+	if (!Marker) return;
+	const FVector Location = PointLocation + MarkerOffset;
+	if (Marker->GetWidgetSpace() == EWidgetSpace::World)
+	{
+		Marker->SetWorldLocationAndRotation(Location, (Camera->GetComponentLocation() - Location).Rotation());
+	}
+	else
+	{
+		Marker->SetWorldLocation(Location);
+	}
 }
 
 void UActLockOnComponent::ClearLock()
@@ -174,11 +218,12 @@ void UActLockOnComponent::ClearLock()
 	}
 	bTracking = false;
 	bRestoringCamera = true;
-	if (Marker) Marker->SetVisibility(false);
 	Character->bUseControllerRotationYaw = bSavedUseControlYaw;
 	Character->GetCharacterMovement()->bOrientRotationToMovement = bSavedOrientToMovement;
 	Character->GetCharacterMovement()->bUseControllerDesiredRotation = bSavedUseDesiredRotation;
 	ResetGestures();
+	if (Marker) Marker->SetVisibility(false);
+	if (MarkerWidget) MarkerWidget->SetLockTarget(nullptr);
 }
 
 void UActLockOnComponent::OnTargetLost()
@@ -324,7 +369,7 @@ void UActLockOnComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 		return;
 	}
 
-	Marker->SetWorldLocation(Location);
+	UpdateMarkerTransform(Location);
 	// 角色只在水平面上面向目标。镜头单独从弹簧臂枢轴瞄准锁定点，以便跟踪不同高度的部位。
 	const FVector FlatDirection(ToPoint.X, ToPoint.Y, 0);
 	if (!FlatDirection.IsNearlyZero()) Character->SetActorRotation(FlatDirection.Rotation());
@@ -353,5 +398,6 @@ void UActLockOnComponent::EndPlay(const EEndPlayReason::Type Reason)
 		Marker->DestroyComponent();
 		Marker = nullptr;
 	}
+	MarkerWidget = nullptr;
 	Super::EndPlay(Reason);
 }

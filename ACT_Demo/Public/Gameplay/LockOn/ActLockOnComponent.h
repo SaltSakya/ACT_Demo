@@ -1,13 +1,14 @@
 #pragma once
 
 #include "Components/ActorComponent.h"
+#include "Components/WidgetComponent.h"
 #include "ActLockOnComponent.generated.h"
 
 class AActCharacter;
+class UActLockMarkerWidget;
 class UActLockTargetComponent;
 class UCameraComponent;
 class USpringArmComponent;
-class UWidgetComponent;
 
 /** 锁定时视角输入的用途。A 临时偏转镜头，C 按屏幕方向切换锁定点。 */
 UENUM(BlueprintType)
@@ -89,6 +90,24 @@ private:
 	UPROPERTY(EditAnywhere, Category="锁定机制|模式C", meta=(ClampMin="0", Units="s", DisplayName="鼠标切换间隔"))
 	float MouseSwitchInterval = 0.3f;
 
+	/** 可替换为继承 ActLockMarkerWidget 的 WBP。留空时只执行锁定逻辑。 */
+	UPROPERTY(EditAnywhere, Category="锁定机制|标记", meta=(DisplayName="标记控件类"))
+	TSubclassOf<UActLockMarkerWidget> MarkerWidgetClass;
+	/** 屏幕空间标记叠加在视口上。世界空间标记朝向相机，可被场景物体遮挡。 */
+	UPROPERTY(EditAnywhere, Category="锁定机制|标记", meta=(DisplayName="显示空间"))
+	EWidgetSpace MarkerSpace = EWidgetSpace::Screen;
+	/** 屏幕空间缩放控件，世界空间缩放承载控件的平面。 */
+	UPROPERTY(EditAnywhere, Category="锁定机制|标记", meta=(ClampMin="0.01", DisplayName="标记缩放"))
+	float MarkerScale = 1.f;
+	/** 采用控件的期望尺寸。需要固定画布大小时，可关闭此项并设置绘制尺寸。 */
+	UPROPERTY(EditAnywhere, Category="锁定机制|标记", meta=(DisplayName="按控件期望尺寸绘制"))
+	bool bMarkerDrawAtDesiredSize = true;
+	UPROPERTY(EditAnywhere, Category="锁定机制|标记", meta=(EditCondition="!bMarkerDrawAtDesiredSize", ClampMin="1", DisplayName="绘制尺寸"))
+	FIntPoint MarkerDrawSize = FIntPoint(64, 64);
+	/** 相对锁定点的世界坐标偏移，单位为厘米。只移动标记，不影响角色和镜头的瞄准。 */
+	UPROPERTY(EditAnywhere, Category="锁定机制|标记", meta=(Units="cm", DisplayName="标记位置偏移"))
+	FVector MarkerOffset = FVector::ZeroVector;
+
 	/** Target 管理整个目标的可锁定状态，Point 给出本次瞄准的位置。同一目标可提供多个 Point。 */
 	struct FCandidate
 	{
@@ -99,8 +118,12 @@ private:
 	FCandidate FindCandidate(int32 Direction = 0, const AActor* Excluded = nullptr) const;
 	/** 检查相机到锁定点的 Visibility 通道视线是否畅通。 */
 	bool HasSightTo(const USceneComponent& Point) const;
-	/** 开始跟踪已筛选的候选点，转移断锁事件订阅，并更新屏幕标记。 */
+	/** 开始跟踪已筛选的候选点，转移断锁事件订阅，并更新标记。 */
 	void Select(const FCandidate& Candidate);
+	/** 首次锁定时创建本地玩家的控件，切点时向同一控件传递新目标。 */
+	void ShowMarker(USceneComponent* Point);
+	/** 将标记放在瞄准点加偏移的位置，并让世界空间的标记面向相机。 */
+	void UpdateMarkerTransform(const FVector& PointLocation);
 	/** 处理目标主动断锁或维持条件失效，安排下一次 Tick 尝试接锁其他目标。 */
 	void OnTargetLost();
 	/** 尝试沿指定屏幕方向切点。成功返回 true，无候选时保持原锁定。 */
@@ -116,9 +139,12 @@ private:
 	TObjectPtr<UCameraComponent> Camera;
 	UPROPERTY(Transient)
 	TObjectPtr<USpringArmComponent> Boom;
-	/** 跟随锁定点的屏幕空间标记，由本地玩家复用。 */
+	/** 承载标记 WBP 的组件，由本地玩家复用。 */
 	UPROPERTY(Transient)
 	TObjectPtr<UWidgetComponent> Marker;
+	/** 单独持有 WBP，确保角色退场时即便显示组件先释放了控件，仍可通知它解除目标订阅。 */
+	UPROPERTY(Transient)
+	TObjectPtr<UActLockMarkerWidget> MarkerWidget;
 	// 接收目标的断锁通知，弱引用允许目标独立销毁。
 	TWeakObjectPtr<UActLockTargetComponent> LockedTarget;
 	// 镜头、角色朝向和标记实际跟踪的点，可以是目标组件自身或显式配置的部位。
