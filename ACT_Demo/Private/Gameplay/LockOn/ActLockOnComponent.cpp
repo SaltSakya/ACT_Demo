@@ -1,5 +1,6 @@
 #include "Gameplay/LockOn/ActLockOnComponent.h"
 
+#include "ACT_Demo.h"
 #include "Camera/CameraComponent.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/LocalPlayer.h"
@@ -11,15 +12,29 @@
 #include "Gameplay/LockOn/ActLockMarkerWidget.h"
 #include "Gameplay/LockOn/ActLockTargetComponent.h"
 #include "SceneView.h"
-#include "UObject/ConstructorHelpers.h"
 #include "UObject/UObjectIterator.h"
+
+namespace
+{
+	// 在剩余时间内做二次缓出，返回本帧要消除的剩余偏差比例。到时精确归零。
+	float AdvanceEaseOut(float& Remaining, float DeltaTime, float Speed)
+	{
+		const float Step = DeltaTime * Speed * 0.5f;
+		if (Remaining <= Step)
+		{
+			Remaining = 0.f;
+			return 1.f;
+		}
+		const float Alpha = FMath::InterpEaseOut(0.f, 1.f, Step / Remaining, 2.f);
+		Remaining -= Step;
+		return Alpha;
+	}
+}
 
 UActLockOnComponent::UActLockOnComponent()
 {
 	PrimaryComponentTick.bCanEverTick = true;
 	PrimaryComponentTick.bStartWithTickEnabled = false;
-	static ConstructorHelpers::FClassFinder<UActLockMarkerWidget> DefaultMarker(TEXT("/Game/MyTest/UI/WBP_LockMarker"));
-	MarkerWidgetClass = DefaultMarker.Class;
 }
 
 void UActLockOnComponent::InitializeRig(UCameraComponent* InCamera, USpringArmComponent* InBoom)
@@ -135,14 +150,14 @@ void UActLockOnComponent::Select(const FCandidate& Candidate)
 			SavedTargetOffset = Boom->TargetOffset;
 		}
 		bRestoringCamera = false;
-		ResetGestures();
 	}
 	bTracking = true;
 	bAcquireAfterLoss = false;
 	LockedTarget = Candidate.Target;
 	LockedPoint = Candidate.Point;
 	LockedTarget->OnLocksBroken.AddUObject(this, &UActLockOnComponent::OnTargetLost);
-	LookOffset = FVector2D::ZeroVector;
+	// A、B 重新选点后清除上一目标的手动偏转。C 连续切点时保留鼠标冷却和摇杆状态。
+	if (Mode != EActLockMode::SwitchTarget) ResetGestures();
 	OccludedFor = 0.f;
 	SetComponentTickEnabled(true);
 
@@ -151,7 +166,15 @@ void UActLockOnComponent::Select(const FCandidate& Candidate)
 
 void UActLockOnComponent::ShowMarker(USceneComponent* Point)
 {
-	if (!MarkerWidgetClass) return;
+	if (!MarkerWidgetClass)
+	{
+		if (!bWarnedMissingMarker)
+		{
+			UE_LOG(LogACT_Demo, Warning, TEXT("%s: MarkerWidgetClass is unset. Lock-on marker hidden."), *GetPathName());
+			bWarnedMissingMarker = true;
+		}
+		return;
+	}
 	APlayerController* PC = CastChecked<APlayerController>(Character->GetController());
 	if (!Marker)
 	{
@@ -245,7 +268,11 @@ void UActLockOnComponent::SetMode(EActLockMode NewMode)
 void UActLockOnComponent::ResetGestures()
 {
 	LookOffset = FVector2D::ZeroVector;
-	bLookThisFrame = false;
+	PendingOrbit = FVector2D::ZeroVector;
+	LastLookTime = -DBL_MAX;
+	ConeEntryRemaining = 1.f;
+	CameraReturnRemaining = 0.f;
+	FocusBlend = 0.f;
 	MouseTravel = 0.f;
 	LastMouseMove = LastMouseSwitch = -DBL_MAX;
 }
@@ -262,26 +289,33 @@ bool UActLockOnComponent::HandleLook(const FVector2D& Look, bool bGamepad)
 	if (!bTracking) return false;
 	const auto* PC = Cast<APlayerController>(Character->GetController());
 	if (!PC || PC->IsLookInputIgnored()) return true;
-	if (Mode == EActLockMode::FreeLook)
+	if (Mode != EActLockMode::SwitchTarget)
 	{
-		if (!Look.IsNearlyZero())
+		const float Threshold = bGamepad ? StickLookThreshold : MouseLookThreshold;
+		if (Look.IsNearlyZero() || Look.SizeSquared() < FMath::Square(Threshold)) return true;
+
+		FVector2D Scale(1, 1);
+		if (GetDefault<UInputSettings>()->bEnableLegacyInputScales)
 		{
-			FVector2D Scale(1, 1);
-			if (GetDefault<UInputSettings>()->bEnableLegacyInputScales)
-			{
-				// 沿用自由视角的控制器轴缩放，使锁定前后的输入方向一致。
-				PRAGMA_DISABLE_DEPRECATION_WARNINGS
-				Scale = FVector2D(PC->GetDeprecatedInputYawScale(), PC->GetDeprecatedInputPitchScale());
-				PRAGMA_ENABLE_DEPRECATION_WARNINGS
-			}
-			if (bGamepad)
-			{
-				// 鼠标输入是本帧的位移量。摇杆给出持续偏转量，保留轴方向，并用角速度乘帧时间换算为本帧角度。
-				Scale = FVector2D(FMath::Sign(Scale.X), FMath::Sign(Scale.Y)) * StickDegreesPerSecond * GetWorld()->GetDeltaSeconds();
-			}
+			// 沿用自由视角的控制器轴缩放，使锁定前后的输入方向一致。
+			PRAGMA_DISABLE_DEPRECATION_WARNINGS
+			Scale = FVector2D(PC->GetDeprecatedInputYawScale(), PC->GetDeprecatedInputPitchScale());
+			PRAGMA_ENABLE_DEPRECATION_WARNINGS
+		}
+		if (bGamepad)
+		{
+			// 鼠标输入是本帧的位移量。摇杆给出持续偏转量，保留轴方向，并用角速度乘帧时间换算为本帧角度。
+			Scale = FVector2D(FMath::Sign(Scale.X), FMath::Sign(Scale.Y)) * StickDegreesPerSecond * GetWorld()->GetDeltaSeconds();
+		}
+		LastLookTime = GetWorld()->GetTimeSeconds();
+		if (Mode == EActLockMode::Cone)
+		{
+			PendingOrbit += Look * Scale;
+		}
+		else
+		{
 			LookOffset.X = FMath::Clamp(LookOffset.X + Look.X * Scale.X, -MaxLookOffset.X, MaxLookOffset.X);
 			LookOffset.Y = FMath::Clamp(LookOffset.Y + Look.Y * Scale.Y, -MaxLookOffset.Y, MaxLookOffset.Y);
-			bLookThisFrame = true;
 		}
 		return true;
 	}
@@ -309,6 +343,121 @@ bool UActLockOnComponent::HandleLook(const FVector2D& Look, bool bGamepad)
 	return true;
 }
 
+FRotator UActLockOnComponent::UpdateConeArm(const FRotator& Current, const FRotator& Axis, float DeltaTime)
+{
+	const FVector2D Input = PendingOrbit;
+	PendingOrbit = FVector2D::ZeroVector;
+	FRotator Arm = Current.GetNormalized();
+	Arm.Roll = 0;
+	Arm.Pitch = FMath::Clamp(Arm.Pitch, -85.0, 85.0);
+
+	const FVector Forward = Axis.Vector();
+	const double HalfAngle = FMath::DegreesToRadians(ConeHalfAngle);
+	const double CosLimit = FMath::Cos(HalfAngle);
+	const auto InCone = [&](const FRotator& Rotation)
+	{
+		return Forward.Dot(Rotation.Vector()) >= CosLimit - UE_DOUBLE_SMALL_NUMBER;
+	};
+
+	// 锥轴随角色和目标移动。选点时平滑入锥，移动越界则直接跟随最近的锥面。
+	if (!InCone(Arm))
+	{
+		const FVector Direction = Arm.Vector();
+		FVector Side = Direction - Forward * Forward.Dot(Direction);
+		if (!Side.Normalize()) Side = FRotationMatrix(Axis).GetUnitAxis(EAxis::Y);
+		FRotator Boundary = (Forward * CosLimit + Side * FMath::Sin(HalfAngle)).Rotation();
+		Boundary.Pitch = FMath::Clamp(Boundary.Pitch, -85.0, 85.0);
+		if (ConeEntryRemaining > 0.f && Input.IsNearlyZero())
+		{
+			const float Alpha = AdvanceEaseOut(ConeEntryRemaining, DeltaTime, CameraSpeed);
+			return Arm + (Boundary - Arm).GetNormalized() * Alpha;
+		}
+		Arm = Boundary;
+	}
+	ConeEntryRemaining = 0.f;
+
+	if (Input.IsNearlyZero())
+	{
+		// 松手后仅将相机拉回加权构图点，保留弹簧臂的侧视角度。
+		if (CameraReturnRemaining > 0.f && GetWorld()->GetTimeSeconds() - LastLookTime > ReturnDelay)
+		{
+			LookOffset *= 1.f - AdvanceEaseOut(CameraReturnRemaining, DeltaTime, ReturnSpeed);
+		}
+		return Arm;
+	}
+
+	// 反向输入先抵消相机偏转。弹簧臂与相机共用偏航和俯仰上限。
+	const FRotator ArmOffset = (Arm - Axis).GetNormalized();
+	const FVector2D Requested = LookOffset + Input;
+	FRotator Delta = FRotator::ZeroRotator;
+	Delta.Yaw = FMath::Clamp(ArmOffset.Yaw + Requested.X, -MaxLookOffset.X, MaxLookOffset.X) - ArmOffset.Yaw;
+	Delta.Pitch = FMath::Clamp(ArmOffset.Pitch + Requested.Y, -MaxLookOffset.Y, MaxLookOffset.Y) - ArmOffset.Pitch;
+	Delta.Pitch = FMath::Clamp(Delta.Pitch, -85.0 - Arm.Pitch, 85.0 - Arm.Pitch);
+	const FVector2D Extra(Delta.Yaw, Delta.Pitch);
+	const bool bStillDeflected = !LookOffset.IsNearlyZero() && LookOffset.Dot(Extra) > 0.0;
+	if (InCone(Arm + Delta))
+	{
+		// 沿另一方向进入锥体时，相机可能仍有横向或纵向偏转。从此刻的朝向平滑接回构图。
+		if (bStillDeflected) FocusBlend = 0.f;
+		LookOffset = FVector2D::ZeroVector;
+		CameraReturnRemaining = 0.f;
+		return Arm + Delta;
+	}
+
+	CameraReturnRemaining = 1.f;
+	if (bStillDeflected)
+	{
+		// 已经越界时固定弹簧臂，改变输入方向也不会沿锥面滑动。
+		LookOffset = Extra;
+		return Arm;
+	}
+
+	// 首次越界或单帧反推到对侧时，沿偏航、俯仰输入路径找到交点，只把越界部分交给相机。
+	double Inside = 0.0;
+	double Outside = 1.0;
+	for (int32 Step = 0; Step < 16; ++Step)
+	{
+		const double Mid = (Inside + Outside) * 0.5;
+		if (InCone(Arm + Delta * Mid)) Inside = Mid;
+		else Outside = Mid;
+	}
+	LookOffset = Extra * (1.0 - Inside);
+	return Arm + Delta * Inside;
+}
+
+void UActLockOnComponent::UpdateCameraFocus()
+{
+	if (!IsFramingTarget() || !LockedTarget.IsValid() || !LockedPoint.IsValid()) return;
+	const FVector Focus = FMath::Lerp(Character->GetActorLocation(), LockedPoint->GetComponentLocation(),
+		LockedTarget->GetCameraFocusWeight());
+	const FVector ToFocus = Focus - Camera->GetComponentLocation();
+	if (ToFocus.IsNearlyZero()) return;
+
+	// 在本帧实际构图朝向上叠加越界量，避免交接时相机突然转向弹簧臂的正前方。
+	FRotator View = ToFocus.Rotation();
+	View.Yaw += LookOffset.X;
+	View.Pitch = FMath::Clamp(View.Pitch + LookOffset.Y, -90.0, 90.0);
+	const FQuat Socket = Boom->GetSocketQuaternion(USpringArmComponent::SocketName);
+	const FQuat Desired = Socket.Inverse() * View.Quaternion();
+	Camera->SetRelativeRotation(FQuat::Slerp(FocusStartRotation, Desired, FocusBlend));
+}
+
+void UActLockOnComponent::RestoreCameraRotation(float DeltaTime)
+{
+	if (!SavedCameraRotation.IsSet()) return;
+	const FQuat Current = Camera->GetRelativeRotation().Quaternion();
+	const FQuat Next = FMath::QInterpTo(Current, SavedCameraRotation.GetValue(), DeltaTime, CameraSpeed);
+	if (Next.Equals(SavedCameraRotation.GetValue(), 0.0001))
+	{
+		Camera->SetRelativeRotation(SavedCameraRotation.GetValue());
+		SavedCameraRotation.Reset();
+	}
+	else
+	{
+		Camera->SetRelativeRotation(Next);
+	}
+}
+
 void UActLockOnComponent::UpdateCameraOffsets(float DeltaTime)
 {
 	const FVector Socket = bTracking ? FVector::ZeroVector : SavedSocketOffset;
@@ -316,7 +465,9 @@ void UActLockOnComponent::UpdateCameraOffsets(float DeltaTime)
 	Boom->SocketOffset = FMath::VInterpTo(Boom->SocketOffset, Socket, DeltaTime, CameraSpeed);
 	Boom->TargetOffset = FMath::VInterpTo(Boom->TargetOffset, Target, DeltaTime, CameraSpeed);
 	// 插值进入容差后写回精确快照，否则微小残差会让复位状态和 Tick 持续下去。
-	if (bRestoringCamera && Boom->SocketOffset.Equals(Socket, 0.05) && Boom->TargetOffset.Equals(Target, 0.05))
+	if (bRestoringCamera) RestoreCameraRotation(DeltaTime);
+	if (bRestoringCamera && !SavedCameraRotation.IsSet() &&
+		Boom->SocketOffset.Equals(Socket, 0.05) && Boom->TargetOffset.Equals(Target, 0.05))
 	{
 		Boom->SocketOffset = Socket;
 		Boom->TargetOffset = Target;
@@ -356,7 +507,7 @@ void UActLockOnComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 
 	const FVector Location = LockedPoint->GetComponentLocation();
 	const FVector ToPoint = Location - Character->GetActorLocation();
-	// 维持锁定只检查距离和遮挡。A 模式下玩家可以临时转开镜头，目标离开屏幕也能继续跟踪。
+	// 维持锁定只检查距离和遮挡。A、B 模式下玩家可以临时转开镜头，目标离开屏幕也能继续跟踪。
 	if (ToPoint.SizeSquared() > FMath::Square(LockRange))
 	{
 		OnTargetLost();
@@ -373,15 +524,39 @@ void UActLockOnComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	// 角色只在水平面上面向目标。镜头单独从弹簧臂枢轴瞄准锁定点，以便跟踪不同高度的部位。
 	const FVector FlatDirection(ToPoint.X, ToPoint.Y, 0);
 	if (!FlatDirection.IsNearlyZero()) Character->SetActorRotation(FlatDirection.Rotation());
-	if (!bLookThisFrame) LookOffset = FMath::Vector2DInterpTo(LookOffset, FVector2D::ZeroVector, DeltaTime, ReturnSpeed);
-	bLookThisFrame = false;
 	const FVector Pivot = Boom->GetComponentLocation() + Boom->TargetOffset;
 	FRotator Aim = (Location - Pivot).Rotation();
-	Aim.Yaw += LookOffset.X;
-	Aim.Pitch = FMath::Clamp(Aim.Pitch + LookOffset.Y, -85.0, 85.0);
 	AController* Controller = Character->GetController();
-	// A、C 模式都通过控制旋转驱动弹簧臂，A 的临时视角偏移已叠加到 Aim。
-	Controller->SetControlRotation(FMath::RInterpTo(Controller->GetControlRotation(), Aim, DeltaTime, CameraSpeed));
+	if (Mode == EActLockMode::Cone)
+	{
+		Aim.Pitch = FMath::Clamp(Aim.Pitch, -85.0, 85.0);
+		Controller->SetControlRotation(UpdateConeArm(Controller->GetControlRotation(), Aim, DeltaTime));
+	}
+	else
+	{
+		if (Mode == EActLockMode::FreeLook && GetWorld()->GetTimeSeconds() - LastLookTime > ReturnDelay)
+		{
+			LookOffset = FMath::Vector2DInterpTo(LookOffset, FVector2D::ZeroVector, DeltaTime, ReturnSpeed);
+		}
+		Aim.Yaw += LookOffset.X;
+		Aim.Pitch = FMath::Clamp(Aim.Pitch + LookOffset.Y, -85.0, 85.0);
+		Controller->SetControlRotation(FMath::RInterpTo(Controller->GetControlRotation(), Aim, DeltaTime, CameraSpeed));
+	}
+
+	if (IsFramingTarget())
+	{
+		if (FocusBlend == 0.f)
+		{
+			FocusStartRotation = Camera->GetRelativeRotation().Quaternion();
+			if (!SavedCameraRotation.IsSet()) SavedCameraRotation = FocusStartRotation;
+		}
+		FocusBlend = FMath::FInterpTo(FocusBlend, 1.f, DeltaTime, CameraSpeed);
+	}
+	else
+	{
+		FocusBlend = 0.f;
+		RestoreCameraRotation(DeltaTime);
+	}
 }
 
 void UActLockOnComponent::EndPlay(const EEndPlayReason::Type Reason)
@@ -391,6 +566,7 @@ void UActLockOnComponent::EndPlay(const EEndPlayReason::Type Reason)
 	{
 		Boom->SocketOffset = SavedSocketOffset;
 		Boom->TargetOffset = SavedTargetOffset;
+		if (SavedCameraRotation.IsSet()) Camera->SetRelativeRotation(SavedCameraRotation.GetValue());
 		bRestoringCamera = false;
 	}
 	if (Marker)

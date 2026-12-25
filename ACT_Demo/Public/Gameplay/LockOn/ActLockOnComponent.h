@@ -10,12 +10,13 @@ class UActLockTargetComponent;
 class UCameraComponent;
 class USpringArmComponent;
 
-/** 锁定时视角输入的用途。A 临时偏转镜头，C 按屏幕方向切换锁定点。 */
+/** A 临时偏转镜头，B 在锥体内保留侧视构图，C 按屏幕方向切换锁定点。 */
 UENUM(BlueprintType)
 enum class EActLockMode : uint8
 {
-	FreeLook UMETA(DisplayName="A · 临时调整视角"),
-	SwitchTarget UMETA(DisplayName="C · 视角输入切敌")
+	FreeLook	 = 0	UMETA(DisplayName="A · 临时调整视角"),
+	SwitchTarget = 1	UMETA(DisplayName="C · 视角输入切敌"),
+	Cone		 = 2	UMETA(DisplayName="B · 锥形范围构图"),
 };
 
 /** 管理本地玩家的锁定点、角色朝向和弹簧臂镜头，协调锁定、接锁和镜头复位。 */
@@ -30,7 +31,7 @@ public:
 	/** 由角色在 BeginPlay 中传入相机和弹簧臂，并安排移动、锁定与镜头的更新顺序。 */
 	void InitializeRig(UCameraComponent* InCamera, USpringArmComponent* InBoom);
 
-	/** 首次按下锁定键时从屏幕中心选点。已锁定时，C 直接解锁，A 重新选点，选中原点或找不到候选时解锁。 */
+	/** 首次锁定从屏幕中心选点。已锁定时，C 直接解锁，A、B 重新选点，选中原点或找不到候选时解锁。 */
 	UFUNCTION(BlueprintCallable, Category="锁定机制")
 	void ToggleLock();
 
@@ -48,6 +49,9 @@ public:
 
 	/** 处理鼠标或手柄的视角输入。返回 true 表示锁定模式已接管输入，返回 false 时角色继续执行自由视角逻辑。 */
 	bool HandleLook(const FVector2D& Look, bool bGamepad);
+
+	/** 角色取景前调用。此时弹簧臂已完成滞后和碰撞检测，B 可从本帧实际相机位置瞄准构图点。 */
+	void UpdateCameraFocus();
 
 protected:
 	/** 检查锁定能否维持并更新朝向和镜头，同时处理丢锁后的接锁与解锁后的镜头复位。 */
@@ -71,15 +75,27 @@ private:
 	/** 锁定时在原有弹簧臂起点偏移上，沿世界 Z 轴额外抬高的厘米数。 */
 	UPROPERTY(EditAnywhere, Category="锁定机制|相机", meta=(ClampMin="0", Units="cm", DisplayName="相机高度"))
 	float LockCameraHeight = 65.f;
-	/** A 模式相对默认瞄准方向的偏转上限。X 为偏航角，Y 为俯仰角，单位为度。 */
-	UPROPERTY(EditAnywhere, Category="锁定机制|模式A", meta=(Units="deg", DisplayName="最大视角偏移"))
+	/** X 为偏航角，Y 为俯仰角。B 的弹簧臂偏转和相机额外偏转共用此上限。 */
+	UPROPERTY(EditAnywhere, Category="锁定机制|模式A和B", meta=(ClampMin="0", Units="deg", DisplayName="最大视角偏移"))
 	FVector2D MaxLookOffset = FVector2D(65, 30);
-	/** A 模式停止视角输入后，临时偏转角衰减到零的插值速度。 */
-	UPROPERTY(EditAnywhere, Category="锁定机制|模式A", meta=(ClampMin="0.1", DisplayName="视角回归速度"))
+	/** 从最后一次有效视角输入开始计时。A 回到正后方，B 只消除相机的额外偏转。 */
+	UPROPERTY(EditAnywhere, Category="锁定机制|模式A和B", meta=(ClampMin="0", Units="s", DisplayName="视角回归延迟"))
+	float ReturnDelay = 0.3f;
+	/** 视角输入停止并经过延迟后的回归速度。B 用 2 / 速度 秒重新对准构图点。 */
+	UPROPERTY(EditAnywhere, Category="锁定机制|模式A和B", meta=(ClampMin="0.1", DisplayName="视角回归速度"))
 	float ReturnSpeed = 5.f;
-	/** A 模式下摇杆满幅输入对应的角速度，单位为度/秒。 */
-	UPROPERTY(EditAnywhere, Category="锁定机制|模式A", meta=(ClampMin="1", DisplayName="摇杆旋转速度"))
+	/** 按输入映射后的二维位移长度判断。微小抖动不偏转视角，也不刷新回归计时。 */
+	UPROPERTY(EditAnywhere, Category="锁定机制|模式A和B", meta=(ClampMin="0", DisplayName="鼠标视角输入阈值"))
+	float MouseLookThreshold = 0.01f;
+	/** 映射后的摇杆偏移量低于该值视为松手。 */
+	UPROPERTY(EditAnywhere, Category="锁定机制|模式A和B", meta=(ClampMin="0", ClampMax="1", DisplayName="摇杆视角输入阈值"))
+	float StickLookThreshold = 0.1f;
+	/** 摇杆满幅输入对应的角速度，单位为度/秒。 */
+	UPROPERTY(EditAnywhere, Category="锁定机制|模式A和B", meta=(ClampMin="1", DisplayName="摇杆旋转速度"))
 	float StickDegreesPerSecond = 120.f;
+	/** 弹簧臂与枢轴指向锁定点的方向之间允许的最大夹角。越过锥面后只旋转相机。 */
+	UPROPERTY(EditAnywhere, Category="锁定机制|模式B", meta=(ClampMin="0", ClampMax="89", Units="deg", DisplayName="圆锥半角"))
+	float ConeHalfAngle = 25.f;
 	/** C 模式的水平摇杆触发阈值。回到该值的一半以内后才允许下一次拨动。 */
 	UPROPERTY(EditAnywhere, Category="锁定机制|模式C", meta=(ClampMin="0.1", ClampMax="1", DisplayName="摇杆切换阈值"))
 	float StickSwitchThreshold = 0.65f;
@@ -90,7 +106,7 @@ private:
 	UPROPERTY(EditAnywhere, Category="锁定机制|模式C", meta=(ClampMin="0", Units="s", DisplayName="鼠标切换间隔"))
 	float MouseSwitchInterval = 0.3f;
 
-	/** 可替换为继承 ActLockMarkerWidget 的 WBP。留空时只执行锁定逻辑。 */
+	/** 选择继承 ActLockMarkerWidget 的 WBP。留空时隐藏标记，首次锁定时输出一次警告。 */
 	UPROPERTY(EditAnywhere, Category="锁定机制|标记", meta=(DisplayName="标记控件类"))
 	TSubclassOf<UActLockMarkerWidget> MarkerWidgetClass;
 	/** 屏幕空间标记叠加在视口上。世界空间标记朝向相机，可被场景物体遮挡。 */
@@ -130,6 +146,12 @@ private:
 	bool SwitchSide(int32 Direction);
 	/** 将弹簧臂偏移平滑过渡到锁定构图或保存的自由镜头位置。 */
 	void UpdateCameraOffsets(float DeltaTime);
+	/** B 模式下约束弹簧臂朝向。角色移动时跟随最近的锥面，手动越界时将剩余输入交给相机。 */
+	FRotator UpdateConeArm(const FRotator& Current, const FRotator& Axis, float DeltaTime);
+	/** 首次锁定或切敌的入锥过渡结束后，持续使用加权构图作为相机旋转基准。 */
+	bool IsFramingTarget() const { return Mode == EActLockMode::Cone && ConeEntryRemaining == 0.f; }
+	/** 离开 B 构图时将相机自身旋转恢复到接管前的值。 */
+	void RestoreCameraRotation(float DeltaTime);
 	/** 清除临时视角偏转、鼠标累计量和计时。摇杆需实际回中才会重新触发。 */
 	void ResetGestures();
 
@@ -154,8 +176,21 @@ private:
 	// 自由镜头的两项偏移快照，依次为弹簧臂末端局部偏移和起点世界空间偏移。
 	FVector SavedSocketOffset = FVector::ZeroVector;
 	FVector SavedTargetOffset = FVector::ZeroVector;
-	// A 模式目前叠加的偏航角和俯仰角，单位为度。
+	// 仅在 B 接管相机自身旋转期间有效。镜头复位中重新锁定时继续使用原始快照。
+	TOptional<FQuat> SavedCameraRotation;
+	// 从进入锥体时的相机局部朝向平滑切入加权构图，完成后精确跟踪构图点。
+	FQuat FocusStartRotation = FQuat::Identity;
+	float FocusBlend = 0.f;
+	// 首次锁定和切敌时，弹簧臂从锥外进入锥内的剩余时间比例。
+	float ConeEntryRemaining = 1.f;
+	// B 模式下，越界偏转回归构图点的剩余时间比例。
+	float CameraReturnRemaining = 0.f;
+	// A 叠加在弹簧臂上的偏转，或 B 超出锥面后叠加在相机上的偏转。依次为偏航角、俯仰角。
 	FVector2D LookOffset = FVector2D::ZeroVector;
+	// B 本帧的视角输入，等 Tick 拿到最新的锥轴方向后再分配给弹簧臂和相机。
+	FVector2D PendingOrbit = FVector2D::ZeroVector;
+	// A、B 共用最后一次超过设备阈值的输入时间。
+	double LastLookTime = -DBL_MAX;
 	// 鼠标上次成功切点和上次水平输入的游戏时间，分别用于冷却和区分两次横移。
 	double LastMouseSwitch = -DBL_MAX;
 	double LastMouseMove = -DBL_MAX;
@@ -169,8 +204,8 @@ private:
 	bool bRestoringCamera = false;
 	// 下一次 Tick 执行一次自动接锁搜索。
 	bool bAcquireAfterLoss = false;
-	// 本帧 A 模式收到过非零视角输入，本次镜头更新跳过回正。
-	bool bLookThisFrame = false;
+	// 同一个锁定组件缺少标记配置时只警告一次。
+	bool bWarnedMissingMarker = false;
 	// 本次摇杆拨动已越过阈值，持续推住时屏蔽重复触发。
 	bool bStickLatched = false;
 	// 锁定前三项转向设置的快照，分别控制跟随控制器偏航、朝移动方向旋转和使用控制器期望旋转。
