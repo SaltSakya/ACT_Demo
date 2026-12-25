@@ -80,8 +80,7 @@ void AActCharacter::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 {
 	LockOnComponent->UpdateCameraFocus();
 	Super::CalcCamera(DeltaTime, OutResult);
-	// 弹簧臂滞后和 B 模式的相机复位可能暂时保留旧角度，切换状态当帧也要限制最终视角。
-	OutResult.Rotation.Pitch = LockOnComponent->ClampCameraPitch(FRotator::NormalizeAxis(OutResult.Rotation.Pitch));
+	OutResult.Rotation.Pitch = LockOnComponent->LimitViewPitch(FRotator::NormalizeAxis(OutResult.Rotation.Pitch));
 }
 
 // Called every frame
@@ -94,7 +93,7 @@ void AActCharacter::Tick(float DeltaTime)
 	{
 		FRotator View = Controller->GetControlRotation();
 		const double Pitch = FRotator::NormalizeAxis(View.Pitch);
-		View.Pitch = LockOnComponent->ClampCameraPitch(Pitch);
+		View.Pitch = LockOnComponent->UpdateFreePitch(Pitch, DeltaTime);
 		if (View.Pitch != Pitch) Controller->SetControlRotation(View);
 	}
 }

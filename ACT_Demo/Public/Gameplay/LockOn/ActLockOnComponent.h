@@ -60,8 +60,11 @@ public:
 	/** 处理鼠标或手柄的视角输入。返回 true 表示锁定模式已接管输入，返回 false 时角色继续执行自由视角逻辑。 */
 	bool HandleLook(const FVector2D& Look, bool bGamepad);
 
-	/** 按当前锁定状态限制世界空间俯仰角。以水平为 0°，向上为正，向下为负。 */
-	double ClampCameraPitch(double Pitch) const;
+	/** 自由视角下，控制器已叠加本帧输入。范围收窄时只接受靠近范围的输入。 */
+	double UpdateFreePitch(double Pitch, float DeltaTime);
+
+	/** 弹簧臂滞后和 B 模式构图会使画面不同于控制旋转，按上一帧实际视角独立限幅。 */
+	double LimitViewPitch(double Pitch);
 
 	/** 角色取景前调用。此时弹簧臂已完成滞后和碰撞检测，B 可从本帧实际相机位置瞄准构图点。 */
 	void UpdateCameraFocus();
@@ -161,6 +164,12 @@ private:
 	bool SwitchSide(int32 Direction);
 	/** 将弹簧臂偏移平滑过渡到锁定构图或保存的自由镜头位置。 */
 	void UpdateCameraOffsets(float DeltaTime);
+	/** 目标角始终限制在当前配置范围内。以水平为 0°，向上为正。 */
+	double ClampCameraPitch(double Pitch) const;
+	/** 起点在范围外时保留原有越界量，但不允许继续向外或越过另一侧边界。 */
+	double LimitPitchStep(double Start, double Desired) const;
+	/** 视角或控制旋转尚在回归时，舍弃使其进一步越界的输入。 */
+	bool IsOutwardPitchInput(double ControlPitch, double Input) const;
 	/** 在自动瞄准的俯仰角上叠加手动偏转，丢弃超出上下限的输入。 */
 	double ApplyLookPitch(double BasePitch);
 	/** B 模式下约束弹簧臂朝向。角色移动时跟随最近的锥面，手动越界时将剩余输入交给相机。 */
@@ -204,8 +213,13 @@ private:
 	float CameraReturnRemaining = 0.f;
 	// A 叠加在弹簧臂上的偏转，或 B 超出锥面后叠加在相机上的偏转。依次为偏航角、俯仰角。
 	FVector2D LookOffset = FVector2D::ZeroVector;
-	// B 本帧的视角输入，等 Tick 拿到最新的锥轴方向后再分配给弹簧臂和相机。
-	FVector2D PendingOrbit = FVector2D::ZeroVector;
+	// A、B 的输入先用于缩短越界距离，剩余部分再按各自的规则分配给弹簧臂和相机。
+	FVector2D PendingLook = FVector2D::ZeroVector;
+	// 切换锁定时保留这两个起点，避免把新范围直接应用到上一帧姿态上。
+	TOptional<double> LastControlPitch;
+	TOptional<double> LastViewPitch;
+	// 记录上一帧画面是否已在回归，避免 B 模式每帧重启构图插值。
+	bool bViewOutsideLimits = false;
 	// A、B 共用最后一次超过设备阈值的输入时间。
 	double LastLookTime = -DBL_MAX;
 	// 鼠标上次成功切点和上次水平输入的游戏时间，分别用于冷却和区分两次横移。

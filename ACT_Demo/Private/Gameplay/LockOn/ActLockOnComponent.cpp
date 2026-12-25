@@ -311,7 +311,7 @@ void UActLockOnComponent::SetMode(EActLockMode NewMode)
 void UActLockOnComponent::ResetGestures()
 {
 	LookOffset = FVector2D::ZeroVector;
-	PendingOrbit = FVector2D::ZeroVector;
+	PendingLook = FVector2D::ZeroVector;
 	LastLookTime = -DBL_MAX;
 	ConeEntryRemaining = 1.f;
 	CameraReturnRemaining = 0.f;
@@ -350,16 +350,12 @@ bool UActLockOnComponent::HandleLook(const FVector2D& Look, bool bGamepad)
 			// 鼠标输入是本帧的位移量。摇杆给出持续偏转量，保留轴方向，并用角速度乘帧时间换算为本帧角度。
 			Scale = FVector2D(FMath::Sign(Scale.X), FMath::Sign(Scale.Y)) * StickDegreesPerSecond * GetWorld()->GetDeltaSeconds();
 		}
+		// 按缩放后的世界角度判断输入方向。只屏蔽俯仰分量，无效输入也不推迟回正。
+		FVector2D Input = Look * Scale;
+		if (IsOutwardPitchInput(FRotator::NormalizeAxis(PC->GetControlRotation().Pitch), Input.Y)) Input.Y = 0.0;
+		if (Input.IsNearlyZero()) return true;
 		LastLookTime = GetWorld()->GetTimeSeconds();
-		if (Mode == EActLockMode::Cone)
-		{
-			PendingOrbit += Look * Scale;
-		}
-		else
-		{
-			LookOffset.X = FMath::Clamp(LookOffset.X + Look.X * Scale.X, -MaxLookOffset.X, MaxLookOffset.X);
-			LookOffset.Y = FMath::Clamp(LookOffset.Y + Look.Y * Scale.Y, -MaxLookOffset.Y, MaxLookOffset.Y);
-		}
+		PendingLook += Input;
 		return true;
 	}
 
@@ -389,12 +385,48 @@ bool UActLockOnComponent::HandleLook(const FVector2D& Look, bool bGamepad)
 double UActLockOnComponent::ClampCameraPitch(double Pitch) const
 {
 	// 首次取景可能早于 BeginPlay，此时 InitializeRig 尚未缓存角色。
-	const FVector2f Limits = bTracking ? FVector2f(LockedPitchMin, LockedPitchMax)
-		: CastChecked<AActCharacter>(GetOwner())->GetFreePitchLimits();
+	const AActCharacter* OwnerCharacter = Character ? Character.Get() : CastChecked<AActCharacter>(GetOwner());
+	const FVector2f Limits = bTracking ? FVector2f(LockedPitchMin, LockedPitchMax) : OwnerCharacter->GetFreePitchLimits();
 	// 蓝图运行时赋值不受编辑器元数据约束。容许上下限填反，避免镜头翻过竖直方向。
 	const float Lower = FMath::Clamp(Limits.X, -89.9f, 89.9f);
 	const float Upper = FMath::Clamp(Limits.Y, -89.9f, 89.9f);
 	return FMath::Clamp(Pitch, FMath::Min(Lower, Upper), FMath::Max(Lower, Upper));
+}
+
+double UActLockOnComponent::LimitPitchStep(double Start, double Desired) const
+{
+	// 如果起点已经越界，只把同侧边界临时放宽到起点。回到范围后立即恢复严格限制。
+	const double Limit = ClampCameraPitch(Desired);
+	// 控制器会忽略小于 0.001° 的逐帧变化，接近边界时收掉残差，避免一直处于越界状态。
+	if (FMath::IsNearlyEqual(Desired, Limit, 0.05)) return Limit;
+	return FMath::Clamp(Desired, FMath::Min(Start, Limit), FMath::Max(Start, Limit));
+}
+
+bool UActLockOnComponent::IsOutwardPitchInput(double ControlPitch, double Input) const
+{
+	const double ViewPitch = LastViewPitch.Get(ControlPitch);
+	return (ControlPitch - ClampCameraPitch(ControlPitch)) * Input > 0.0 ||
+		(ViewPitch - ClampCameraPitch(ViewPitch)) * Input > 0.0;
+}
+
+double UActLockOnComponent::UpdateFreePitch(double Pitch, float DeltaTime)
+{
+	const double Previous = LastControlPitch.Get(Pitch);
+	const double Input = IsOutwardPitchInput(Previous, Pitch - Previous) ? 0.0 : Pitch - Previous;
+	const double Boundary = ClampCameraPitch(Previous);
+	const double Returning = FMath::FInterpTo(Previous, Boundary, DeltaTime, CameraSpeed);
+	const double Next = LimitPitchStep(Returning, Returning + Input);
+	LastControlPitch = Next;
+	return Next;
+}
+
+double UActLockOnComponent::LimitViewPitch(double Pitch)
+{
+	// 弹簧臂和相机已各自插值。这里跟随实际运动，不给画面再叠加一层延迟。
+	const double Next = LastViewPitch.IsSet() ? LimitPitchStep(LastViewPitch.GetValue(), Pitch) : ClampCameraPitch(Pitch);
+	LastViewPitch = Next;
+	bViewOutsideLimits = Next != ClampCameraPitch(Next);
+	return Next;
 }
 
 double UActLockOnComponent::ApplyLookPitch(double BasePitch)
@@ -408,8 +440,7 @@ double UActLockOnComponent::ApplyLookPitch(double BasePitch)
 
 FRotator UActLockOnComponent::UpdateConeArm(const FRotator& Current, const FRotator& Axis, float DeltaTime)
 {
-	const FVector2D Input = PendingOrbit;
-	PendingOrbit = FVector2D::ZeroVector;
+	const FVector2D Input = PendingLook;
 	FRotator Arm = Current;
 	Arm.Roll = 0;
 
@@ -590,27 +621,49 @@ void UActLockOnComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	const FVector Pivot = Boom->GetComponentLocation() + Boom->TargetOffset;
 	FRotator Aim = (Location - Pivot).Rotation();
 	AController* Controller = Character->GetController();
-	// 刚锁定或运行时收紧范围时，插值起点也必须在新范围内。
 	FRotator Current = Controller->GetControlRotation().GetNormalized();
-	Current.Pitch = ClampCameraPitch(Current.Pitch);
+	// 优先用朝内的输入缩短越界距离，跨过边界的剩余输入仍可正常调节视角。
+	const double ToRange = ClampCameraPitch(Current.Pitch) - Current.Pitch;
+	const double Inward = FMath::Clamp(PendingLook.Y, FMath::Min(0.0, ToRange), FMath::Max(0.0, ToRange));
+	Current.Pitch += Inward;
+	PendingLook.Y -= Inward;
+	FRotator Next;
 	if (Mode == EActLockMode::Cone)
 	{
+		// 锥面求交使用合法角度，实际弹簧臂仍从原俯仰角平滑靠近解出的角度。
 		Aim.Pitch = ClampCameraPitch(Aim.Pitch);
-		Controller->SetControlRotation(UpdateConeArm(Current, Aim, DeltaTime));
+		FRotator Arm = Current;
+		Arm.Pitch = ClampCameraPitch(Arm.Pitch);
+		Next = UpdateConeArm(Arm, Aim, DeltaTime);
+		if (Arm.Pitch != Current.Pitch)
+		{
+			Next.Pitch = FMath::FInterpTo(Current.Pitch, Next.Pitch, DeltaTime, CameraSpeed);
+		}
 	}
 	else
 	{
+		LookOffset.X = FMath::Clamp(LookOffset.X + PendingLook.X, -MaxLookOffset.X, MaxLookOffset.X);
+		LookOffset.Y = FMath::Clamp(LookOffset.Y + PendingLook.Y, -MaxLookOffset.Y, MaxLookOffset.Y);
 		if (Mode == EActLockMode::FreeLook && GetWorld()->GetTimeSeconds() - LastLookTime > ReturnDelay)
 		{
 			LookOffset = FMath::Vector2DInterpTo(LookOffset, FVector2D::ZeroVector, DeltaTime, ReturnSpeed);
 		}
 		Aim.Yaw += LookOffset.X;
 		Aim.Pitch = ApplyLookPitch(Aim.Pitch);
-		Controller->SetControlRotation(FMath::RInterpTo(Current, Aim, DeltaTime, CameraSpeed));
+		Next = FMath::RInterpTo(Current, Aim, DeltaTime, CameraSpeed);
 	}
+	PendingLook = FVector2D::ZeroVector;
+	Next.Pitch = LimitPitchStep(Current.Pitch, Next.Pitch);
+	Controller->SetControlRotation(Next);
+	LastControlPitch = Next.Pitch;
 
 	if (IsFramingTarget())
 	{
+		// B 构图期间收窄范围时，只有刚越界的那一帧需要从当前相机朝向重新开始过渡。
+		if (!bViewOutsideLimits && LastViewPitch.IsSet() && LastViewPitch.GetValue() != ClampCameraPitch(LastViewPitch.GetValue()))
+		{
+			FocusBlend = 0.f;
+		}
 		if (FocusBlend == 0.f)
 		{
 			FocusStartRotation = Camera->GetRelativeRotation().Quaternion();
