@@ -60,6 +60,9 @@ public:
 	/** 处理鼠标或手柄的视角输入。返回 true 表示锁定模式已接管输入，返回 false 时角色继续执行自由视角逻辑。 */
 	bool HandleLook(const FVector2D& Look, bool bGamepad);
 
+	/** 按当前锁定状态限制世界空间俯仰角。以水平为 0°，向上为正，向下为负。 */
+	double ClampCameraPitch(double Pitch) const;
+
 	/** 角色取景前调用。此时弹簧臂已完成滞后和碰撞检测，B 可从本帧实际相机位置瞄准构图点。 */
 	void UpdateCameraFocus();
 
@@ -85,6 +88,12 @@ private:
 	/** 锁定时在原有弹簧臂起点偏移上，沿世界 Z 轴额外抬高的厘米数。 */
 	UPROPERTY(EditAnywhere, Category="锁定机制|相机", meta=(ClampMin="0", Units="cm", DisplayName="相机高度"))
 	float LockCameraHeight = 65.f;
+	/** A、B、C 共用的最低俯仰角，同时限制弹簧臂和最终视角。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="锁定机制|相机", meta=(AllowPrivateAccess="true", ClampMin="-89.9", ClampMax="89.9", Units="deg", DisplayName="锁定俯仰角下限"))
+	float LockedPitchMin = -85.f;
+	/** A、B、C 共用的最高俯仰角，同时限制弹簧臂和最终视角。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="锁定机制|相机", meta=(AllowPrivateAccess="true", ClampMin="-89.9", ClampMax="89.9", Units="deg", DisplayName="锁定俯仰角上限"))
+	float LockedPitchMax = 85.f;
 	/** X 为偏航角，Y 为俯仰角。B 的弹簧臂偏转和相机额外偏转共用此上限。 */
 	UPROPERTY(EditAnywhere, Category="锁定机制|模式A和B", meta=(ClampMin="0", Units="deg", DisplayName="最大视角偏移"))
 	FVector2D MaxLookOffset = FVector2D(65, 30);
@@ -152,6 +161,8 @@ private:
 	bool SwitchSide(int32 Direction);
 	/** 将弹簧臂偏移平滑过渡到锁定构图或保存的自由镜头位置。 */
 	void UpdateCameraOffsets(float DeltaTime);
+	/** 在自动瞄准的俯仰角上叠加手动偏转，丢弃超出上下限的输入。 */
+	double ApplyLookPitch(double BasePitch);
 	/** B 模式下约束弹簧臂朝向。角色移动时跟随最近的锥面，手动越界时将剩余输入交给相机。 */
 	FRotator UpdateConeArm(const FRotator& Current, const FRotator& Axis, float DeltaTime);
 	/** 首次锁定或切敌的入锥过渡结束后，持续使用加权构图作为相机旋转基准。 */

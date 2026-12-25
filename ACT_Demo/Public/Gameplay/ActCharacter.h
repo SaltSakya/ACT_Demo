@@ -98,6 +98,14 @@ class ACT_DEMO_API AActCharacter : public ACharacter
 	TObjectPtr<UActLockOnComponent> LockOnComponent;
 	
 protected:
+	/** 自由视角的最低俯仰角，负值表示俯视。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="相机", meta=(ClampMin="-89.9", ClampMax="89.9", Units="deg", DisplayName="非锁定俯仰角下限"))
+	float FreePitchMin = -89.9f;
+
+	/** 自由视角的最高俯仰角，正值表示仰视。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="相机", meta=(ClampMin="-89.9", ClampMax="89.9", Units="deg", DisplayName="非锁定俯仰角上限"))
+	float FreePitchMax = 89.9f;
+
 	/** 与攻击蒙太奇的 Motion Warping 通知中 Warp Target Name 对应。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="动作|自动索敌")
 	FName WarpTargetName = TEXT("Vault");
@@ -153,6 +161,7 @@ public:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void UnPossessed() override;
 	virtual void CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult) override;
+	FVector2f GetFreePitchLimits() const { return FVector2f(FreePitchMin, FreePitchMax); }
 
 public:	
 	// Called every frame

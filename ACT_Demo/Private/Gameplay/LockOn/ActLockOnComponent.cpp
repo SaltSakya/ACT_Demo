@@ -386,13 +386,32 @@ bool UActLockOnComponent::HandleLook(const FVector2D& Look, bool bGamepad)
 	return true;
 }
 
+double UActLockOnComponent::ClampCameraPitch(double Pitch) const
+{
+	// 首次取景可能早于 BeginPlay，此时 InitializeRig 尚未缓存角色。
+	const FVector2f Limits = bTracking ? FVector2f(LockedPitchMin, LockedPitchMax)
+		: CastChecked<AActCharacter>(GetOwner())->GetFreePitchLimits();
+	// 蓝图运行时赋值不受编辑器元数据约束。容许上下限填反，避免镜头翻过竖直方向。
+	const float Lower = FMath::Clamp(Limits.X, -89.9f, 89.9f);
+	const float Upper = FMath::Clamp(Limits.Y, -89.9f, 89.9f);
+	return FMath::Clamp(Pitch, FMath::Min(Lower, Upper), FMath::Max(Lower, Upper));
+}
+
+double UActLockOnComponent::ApplyLookPitch(double BasePitch)
+{
+	// 目标本身超出范围时也从边界开始计算偏转，反推视角即可离开边界。
+	BasePitch = ClampCameraPitch(BasePitch);
+	const double Pitch = ClampCameraPitch(BasePitch + LookOffset.Y);
+	LookOffset.Y = Pitch - BasePitch;
+	return Pitch;
+}
+
 FRotator UActLockOnComponent::UpdateConeArm(const FRotator& Current, const FRotator& Axis, float DeltaTime)
 {
 	const FVector2D Input = PendingOrbit;
 	PendingOrbit = FVector2D::ZeroVector;
-	FRotator Arm = Current.GetNormalized();
+	FRotator Arm = Current;
 	Arm.Roll = 0;
-	Arm.Pitch = FMath::Clamp(Arm.Pitch, -85.0, 85.0);
 
 	const FVector Forward = Axis.Vector();
 	const double HalfAngle = FMath::DegreesToRadians(ConeHalfAngle);
@@ -409,7 +428,7 @@ FRotator UActLockOnComponent::UpdateConeArm(const FRotator& Current, const FRota
 		FVector Side = Direction - Forward * Forward.Dot(Direction);
 		if (!Side.Normalize()) Side = FRotationMatrix(Axis).GetUnitAxis(EAxis::Y);
 		FRotator Boundary = (Forward * CosLimit + Side * FMath::Sin(HalfAngle)).Rotation();
-		Boundary.Pitch = FMath::Clamp(Boundary.Pitch, -85.0, 85.0);
+		Boundary.Pitch = ClampCameraPitch(Boundary.Pitch);
 		if (ConeEntryRemaining > 0.f && Input.IsNearlyZero())
 		{
 			const float Alpha = AdvanceEaseOut(ConeEntryRemaining, DeltaTime, CameraSpeed);
@@ -435,8 +454,9 @@ FRotator UActLockOnComponent::UpdateConeArm(const FRotator& Current, const FRota
 	FRotator Delta = FRotator::ZeroRotator;
 	Delta.Yaw = FMath::Clamp(ArmOffset.Yaw + Requested.X, -MaxLookOffset.X, MaxLookOffset.X) - ArmOffset.Yaw;
 	Delta.Pitch = FMath::Clamp(ArmOffset.Pitch + Requested.Y, -MaxLookOffset.Y, MaxLookOffset.Y) - ArmOffset.Pitch;
-	Delta.Pitch = FMath::Clamp(Delta.Pitch, -85.0 - Arm.Pitch, 85.0 - Arm.Pitch);
+	// 相机的构图俯仰角可能与弹簧臂不同。保留原始偏转量，越过锥面后按实际取景方向限幅。
 	const FVector2D Extra(Delta.Yaw, Delta.Pitch);
+	Delta.Pitch = ClampCameraPitch(Arm.Pitch + Delta.Pitch) - Arm.Pitch;
 	const bool bStillDeflected = !LookOffset.IsNearlyZero() && LookOffset.Dot(Extra) > 0.0;
 	if (InCone(Arm + Delta))
 	{
@@ -479,7 +499,7 @@ void UActLockOnComponent::UpdateCameraFocus()
 	// 在本帧实际构图朝向上叠加越界量，避免交接时相机突然转向弹簧臂的正前方。
 	FRotator View = ToFocus.Rotation();
 	View.Yaw += LookOffset.X;
-	View.Pitch = FMath::Clamp(View.Pitch + LookOffset.Y, -90.0, 90.0);
+	View.Pitch = ApplyLookPitch(View.Pitch);
 	const FQuat Socket = Boom->GetSocketQuaternion(USpringArmComponent::SocketName);
 	const FQuat Desired = Socket.Inverse() * View.Quaternion();
 	Camera->SetRelativeRotation(FQuat::Slerp(FocusStartRotation, Desired, FocusBlend));
@@ -570,10 +590,13 @@ void UActLockOnComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	const FVector Pivot = Boom->GetComponentLocation() + Boom->TargetOffset;
 	FRotator Aim = (Location - Pivot).Rotation();
 	AController* Controller = Character->GetController();
+	// 刚锁定或运行时收紧范围时，插值起点也必须在新范围内。
+	FRotator Current = Controller->GetControlRotation().GetNormalized();
+	Current.Pitch = ClampCameraPitch(Current.Pitch);
 	if (Mode == EActLockMode::Cone)
 	{
-		Aim.Pitch = FMath::Clamp(Aim.Pitch, -85.0, 85.0);
-		Controller->SetControlRotation(UpdateConeArm(Controller->GetControlRotation(), Aim, DeltaTime));
+		Aim.Pitch = ClampCameraPitch(Aim.Pitch);
+		Controller->SetControlRotation(UpdateConeArm(Current, Aim, DeltaTime));
 	}
 	else
 	{
@@ -582,8 +605,8 @@ void UActLockOnComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 			LookOffset = FMath::Vector2DInterpTo(LookOffset, FVector2D::ZeroVector, DeltaTime, ReturnSpeed);
 		}
 		Aim.Yaw += LookOffset.X;
-		Aim.Pitch = FMath::Clamp(Aim.Pitch + LookOffset.Y, -85.0, 85.0);
-		Controller->SetControlRotation(FMath::RInterpTo(Controller->GetControlRotation(), Aim, DeltaTime, CameraSpeed));
+		Aim.Pitch = ApplyLookPitch(Aim.Pitch);
+		Controller->SetControlRotation(FMath::RInterpTo(Current, Aim, DeltaTime, CameraSpeed));
 	}
 
 	if (IsFramingTarget())

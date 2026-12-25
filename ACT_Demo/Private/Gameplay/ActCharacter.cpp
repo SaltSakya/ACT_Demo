@@ -80,6 +80,8 @@ void AActCharacter::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 {
 	LockOnComponent->UpdateCameraFocus();
 	Super::CalcCamera(DeltaTime, OutResult);
+	// 弹簧臂滞后和 B 模式的相机复位可能暂时保留旧角度，切换状态当帧也要限制最终视角。
+	OutResult.Rotation.Pitch = LockOnComponent->ClampCameraPitch(FRotator::NormalizeAxis(OutResult.Rotation.Pitch));
 }
 
 // Called every frame
@@ -87,6 +89,14 @@ void AActCharacter::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
 
+	// 控制器已合并鼠标和手柄输入。在弹簧臂更新前限制自由视角，避免到达边界后继续累积输入。
+	if (Controller && Controller->IsLocalPlayerController() && !LockOnComponent->GetLockedPoint())
+	{
+		FRotator View = Controller->GetControlRotation();
+		const double Pitch = FRotator::NormalizeAxis(View.Pitch);
+		View.Pitch = LockOnComponent->ClampCameraPitch(Pitch);
+		if (View.Pitch != Pitch) Controller->SetControlRotation(View);
+	}
 }
 
 // Called to bind functionality to input
@@ -240,7 +250,6 @@ void AActCharacter::DoMove(const float Right, const float Forward)
 
 void AActCharacter::DoLook(const float Yaw, const float Pitch)
 {
-	//if (LockOn->HandleLook(FVector2D(Yaw, Pitch), false)) return;
 	if (GetController() != nullptr)
 	{
 		// add yaw and pitch input to controller
