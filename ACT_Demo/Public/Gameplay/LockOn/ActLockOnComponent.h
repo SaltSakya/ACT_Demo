@@ -43,6 +43,16 @@ public:
 	UFUNCTION(BlueprintPure, Category="锁定机制")
 	USceneComponent* GetLockedPoint() const { return LockedPoint.Get(); }
 
+	/** Target 管理整个目标的可锁定状态，Point 给出本次瞄准的位置。同一目标可提供多个 Point。 */
+	struct FCandidate
+	{
+		UActLockTargetComponent* Target = nullptr;
+		USceneComponent* Point = nullptr;
+	};
+
+	/** 攻击优先使用当前锁定点，其次在移动方向、角色朝向的扇区中依次选敌。不会改变镜头锁定。 */
+	FCandidate FindAttackTarget(const FVector& InputDirection, float HalfAngle, float SkillRange) const;
+
 	/** 切换输入模式，清除临时视角偏转和鼠标累计量，继续跟踪当前点。 */
 	UFUNCTION(BlueprintCallable, Category="锁定机制")
 	void SetMode(EActLockMode NewMode);
@@ -124,12 +134,8 @@ private:
 	UPROPERTY(EditAnywhere, Category="锁定机制|标记", meta=(Units="cm", DisplayName="标记位置偏移"))
 	FVector MarkerOffset = FVector::ZeroVector;
 
-	/** Target 管理整个目标的可锁定状态，Point 给出本次瞄准的位置。同一目标可提供多个 Point。 */
-	struct FCandidate
-	{
-		UActLockTargetComponent* Target = nullptr;
-		USceneComponent* Point = nullptr;
-	};
+	/** 锁定与攻击共用目标有效性和部位枚举规则，分别按屏幕位置和攻击方向排序。 */
+	void ForEachTargetPoint(TFunctionRef<void(UActLockTargetComponent*, USceneComponent*)> Visit, const AActor* Excluded = nullptr) const;
 	/** Direction 为 0 时从屏幕中心选最近点，为 -1 或 +1 时从当前点的左侧或右侧选最近点。Excluded 排除整个 Actor。 */
 	FCandidate FindCandidate(int32 Direction = 0, const AActor* Excluded = nullptr) const;
 	/** 检查相机到锁定点的 Visibility 通道视线是否畅通。 */

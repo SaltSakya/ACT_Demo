@@ -90,7 +90,12 @@ UActLockOnComponent::FCandidate UActLockOnComponent::FindCandidate(int32 Directi
 		}
 	};
 
-	// 只在选点或接锁时枚举目标。跟踪期间每帧只检查当前锁定点。
+	ForEachTargetPoint(Consider, Excluded);
+	return Best;
+}
+
+void UActLockOnComponent::ForEachTargetPoint(TFunctionRef<void(UActLockTargetComponent*, USceneComponent*)> Visit, const AActor* Excluded) const
+{
 	for (TObjectIterator<UActLockTargetComponent> It; It; ++It)
 	{
 		UActLockTargetComponent* Target = *It;
@@ -99,12 +104,50 @@ UActLockOnComponent::FCandidate UActLockOnComponent::FindCandidate(int32 Directi
 		if (!IsValid(Owner) || Owner == Character || Owner == Excluded || Owner->IsActorBeingDestroyed()) continue;
 		// 有显式部位时逐点参与筛选。未配置部位的目标使用目标组件自身的位置。
 		TInlineComponentArray<UActLockPointComponent*> Points(Owner);
-		if (Points.IsEmpty()) Consider(Target, Target);
+		if (Points.IsEmpty()) Visit(Target, Target);
 		for (UActLockPointComponent* Point : Points)
 		{
-			if (Point->IsRegistered()) Consider(Target, Point);
+			if (Point->IsRegistered()) Visit(Target, Point);
 		}
 	}
+}
+
+UActLockOnComponent::FCandidate UActLockOnComponent::FindAttackTarget(const FVector& InputDirection, float HalfAngle, float SkillRange) const
+{
+	if (!Character) return {};
+	if (LockedPoint.IsValid() && LockedPoint->IsRegistered() && LockedTarget.IsValid() &&
+		LockedTarget->IsRegistered() && LockedTarget->IsTargetable())
+	{
+		return {LockedTarget.Get(), LockedPoint.Get()};
+	}
+
+	const FVector Origin = Character->GetActorLocation();
+	const FVector Facing = Character->GetActorForwardVector().GetSafeNormal2D();
+	const double MinDot = FMath::Cos(FMath::DegreesToRadians(HalfAngle));
+	// 索敌可以选中技能范围外的敌人。实际位移目标由角色按本招上限截断。
+	const double SearchRangeSq = FMath::Square(FMath::Max(LockRange, SkillRange));
+	FCandidate Best;
+	double BestDistanceSq = TNumericLimits<double>::Max();
+	bool bBestInInput = false;
+	ForEachTargetPoint([&](UActLockTargetComponent* Target, USceneComponent* Point)
+	{
+		const FVector ToPoint = Point->GetComponentLocation() - Origin;
+		const double DistanceSq = ToPoint.SizeSquared();
+		if (DistanceSq > SearchRangeSq || ToPoint.IsNearlyZero()) return;
+
+		// 先比较方向优先级，同一扇区选最近的可见部位。视线从角色出发，侧视镜头不会改变判定。
+		const FVector Direction = ToPoint.GetSafeNormal2D();
+		const bool bInInput = !InputDirection.IsNearlyZero() && InputDirection.Dot(Direction) >= MinDot;
+		if (!bInInput && (bBestInInput || Facing.Dot(Direction) < MinDot)) return;
+		if (bInInput == bBestInInput && DistanceSq >= BestDistanceSq) return;
+		FCollisionQueryParams Params(SCENE_QUERY_STAT(ActAttackSight), false, Character);
+		Params.AddIgnoredActor(Point->GetOwner());
+		if (GetWorld()->LineTraceTestByChannel(Origin, Point->GetComponentLocation(), ECC_Visibility, Params)) return;
+
+		Best = {Target, Point};
+		BestDistanceSq = DistanceSq;
+		bBestInInput = bInInput;
+	});
 	return Best;
 }
 

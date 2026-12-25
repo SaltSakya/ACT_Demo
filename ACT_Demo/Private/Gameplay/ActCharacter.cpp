@@ -12,6 +12,7 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/SpringArmComponent.h"
 #include "Gameplay/LockOn/ActLockOnComponent.h"
+#include "Gameplay/LockOn/ActLockTargetComponent.h"
 
 // Sets default values
 AActCharacter::AActCharacter()
@@ -57,13 +58,28 @@ AActCharacter::AActCharacter()
 void AActCharacter::BeginPlay()
 {
 	LockOnComponent->InitializeRig(FollowCamera, CameraBoom);
+	AbilitySystemComponent->OnAbilityEnded.AddUObject(this, &AActCharacter::OnActionEnded);
 	Super::BeginPlay();
+}
+
+void AActCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	AbilitySystemComponent->OnAbilityEnded.RemoveAll(this);
+	ClearAttackWarp();
+	Super::EndPlay(EndPlayReason);
 }
 
 void AActCharacter::UnPossessed()
 {
+	ClearAttackWarp();
 	LockOnComponent->ClearLock();
 	Super::UnPossessed();
+}
+
+void AActCharacter::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
+{
+	LockOnComponent->UpdateCameraFocus();
+	Super::CalcCamera(DeltaTime, OutResult);
 }
 
 // Called every frame
@@ -387,7 +403,8 @@ void AActCharacter::OnInputCollectingStateChanged(const FGameplayTag Tag, int32 
 	{
 		UE_LOG(LogTemp, Log, TEXT("OnInputCollectingStateChanged - No input"));
 		// 停止收集输入，尝试激活技能
-		const auto NextAction = GetActionAbility(CachedActionInput, IE_Pressed, CachedMovementInput);
+		const FVector2D MovementInput = CachedMovementInput;
+		const auto NextAction = GetActionAbility(CachedActionInput, IE_Pressed, MovementInput);
 		
 		// 消费缓存
 		CachedMovementInput = FVector2D::ZeroVector;
@@ -395,7 +412,7 @@ void AActCharacter::OnInputCollectingStateChanged(const FGameplayTag Tag, int32 
 		
 		if (NextAction == NAME_None) return;
 		
-		ActivateAbilityByActionRowName(NextAction);
+		ActivateAbilityByActionRowName(NextAction, MovementInput);
 	}
 }
 
@@ -404,12 +421,20 @@ bool AActCharacter::TryActivateAbilityByInput(const EActGameActionInput Input, c
 	const auto ASC = GetAbilitySystemComponent();
 	if (ASC == nullptr) return false;
 	
-	const auto NextAction = GetActionAbility(Input, InputEvent, GetCurrentMovementInput());
+	const FVector2D MovementInput = GetCurrentMovementInput();
+	const auto NextAction = GetActionAbility(Input, InputEvent, MovementInput);
 	if (NextAction == NAME_None) return false;
 	
 	UE_LOG(LogTemp, Log, TEXT("TryActivateClass Ability: %s"), *NextAction.ToString());
 	
-	return ActivateAbilityByActionRowName(NextAction);
+	return ActivateAbilityByActionRowName(NextAction, MovementInput);
+}
+
+FVector AActCharacter::GetCameraRelativeDirection(FVector2D MovementInput) const
+{
+	const FVector CameraForward = FollowCamera->GetForwardVector().GetSafeNormal2D();
+	const FVector CameraRight = FollowCamera->GetRightVector().GetSafeNormal2D();
+	return MovementInput.X * CameraRight + MovementInput.Y * CameraForward;
 }
 
 bool AActCharacter::CheckMovementRequirementSatisfied(const EActGameMovementInputRequirement MovementInputRequirement, const FVector2D MovementInput) const
@@ -428,9 +453,7 @@ bool AActCharacter::CheckMovementRequirementSatisfied(const EActGameMovementInpu
 	if (MovementInput.IsNearlyZero()) return false;
 	const auto CharacterForwardXY = GetActorForwardVector().GetSafeNormal2D();
 	const auto CharacterRightXY = GetActorRightVector().GetSafeNormal2D();
-	const auto CameraForwardXY = FollowCamera->GetForwardVector().GetSafeNormal2D();
-	const auto CameraRightXY = FollowCamera->GetRightVector().GetSafeNormal2D();
-	const auto MovementInputXY = MovementInput.X * CameraRightXY + MovementInput.Y * CameraForwardXY;
+	const FVector MovementInputXY = GetCameraRelativeDirection(MovementInput);
 	
 	switch (MovementInputRequirement)
 	{
@@ -447,21 +470,122 @@ bool AActCharacter::CheckMovementRequirementSatisfied(const EActGameMovementInpu
 	}
 }
 
-bool AActCharacter::ActivateAbilityByActionRowName(const FName RowName)
+bool AActCharacter::ActivateAbilityByActionRowName(FName RowName, FVector2D MovementInput)
 {
 	const auto ASC = GetAbilitySystemComponent();
-	if (ASC == nullptr || RowName == NAME_None) return false;
+	if (!ASC || !ComboAbilityTable || RowName.IsNone()) return false;
 	const auto RowData = ComboAbilityTable->FindRow<FGameplayAbilityComboTableRow>(RowName, TEXT("ActivateAbilityByActionRowName"));
 	if (RowData == nullptr || RowData->GameplayAbility == nullptr) return false;
-	
-	UpdateMotionWarpingTargeting(RowData);
-	
-	return ASC->TryActivateAbilityByClass(RowData->GameplayAbility);
+
+	// 激活失败时保留正在播放的攻击目标。激活可能同步结束技能，返回后重新查找 Spec。
+	const FGameplayAbilitySpec* Spec = ASC->FindAbilitySpecFromClass(RowData->GameplayAbility);
+	if (!Spec) return false;
+	const FGameplayAbilitySpecHandle Handle = Spec->Handle;
+	const float MaxRange = RowData->AutoTargeting ? RowData->MaxTargetingRange : 0.f;
+	const float FollowRange = FMath::Min(RowData->FollowRange, MaxRange);
+	if (!ASC->TryActivateAbility(Handle)) return false;
+	Spec = ASC->FindAbilitySpecFromHandle(Handle);
+	if (Spec && Spec->IsActive())
+	{
+		UpdateMotionWarpingTargeting(Handle, MovementInput, MaxRange, FollowRange);
+	}
+	return true;
 }
 
-void AActCharacter::UpdateMotionWarpingTargeting(const FGameplayAbilityComboTableRow* RowData)
+void AActCharacter::UpdateMotionWarpingTargeting(FGameplayAbilitySpecHandle Ability,
+	FVector2D MovementInput, float MaxRange, float FollowRange)
 {
-	if (!RowData->AutoTargeting) return;
-	
-	//MotionWarpingComponent->AddOrUpdateWarpTargetFromLocation(FName("AutoTarget"), GetActorLocation() + GetActorForwardVector() * RowData->MaxTargetingRange, GetActorRotation());
+	ClearAttackWarp();
+	if (MaxRange <= 0.f || WarpTargetName.IsNone()) return;
+
+	const auto Candidate = LockOnComponent->FindAttackTarget(GetCameraRelativeDirection(MovementInput).GetSafeNormal2D(),
+		AttackTargetHalfAngle, MaxRange);
+	if (!Candidate.Point) return; // 空挥时使用蒙太奇原本的根运动。
+
+	AttackWarp.Ability = Ability;
+	AttackWarp.Name = WarpTargetName;
+	AttackWarp.Origin = GetActorLocation();
+	AttackWarp.Range = MaxRange;
+	const FVector ToTarget = Candidate.Point->GetComponentLocation() - AttackWarp.Origin;
+	const FRotator Facing(0.0, ToTarget.Rotation().Yaw, 0.0);
+
+	// 中距离只记录出招时的位置，超距时沿目标方向截到本招的最大距离。
+	if (FollowRange <= 0.f || ToTarget.SizeSquared() > FMath::Square(FollowRange))
+	{
+		const FVector Destination = AttackWarp.Origin + ToTarget.GetClampedToMaxSize(AttackWarp.Range);
+		MotionWarpingComponent->AddOrUpdateWarpTargetFromLocationAndRotation(AttackWarp.Name, Destination, Facing);
+		return;
+	}
+
+	// 近距离跟随实际锁定部位。校正初始朝向，兼容使用目标旋转的扭曲窗口。
+	AttackWarp.Target = Candidate.Target;
+	AttackWarp.LastSampleTime = GetWorld()->GetTimeSeconds();
+	AttackWarp.LastValidTransform = FTransform(Facing, Candidate.Point->GetComponentLocation());
+	const FQuat RotationOffset = Candidate.Point->GetComponentQuat().Inverse() * Facing.Quaternion();
+	MotionWarpingComponent->AddOrUpdateWarpTargetFromComponent(AttackWarp.Name, Candidate.Point, NAME_None, true,
+		EWarpTargetLocationOffsetDirection::TargetsForwardVector, FVector::ZeroVector, RotationOffset.Rotator());
+	Candidate.Target->OnLocksBroken.AddUObject(this, &AActCharacter::FreezeAttackTarget);
+	MotionWarpingComponent->OnPreUpdate.AddDynamic(this, &AActCharacter::ValidateAttackTarget);
+}
+
+void AActCharacter::ValidateAttackTarget(UMotionWarpingComponent* Warping)
+{
+	const FMotionWarpingTarget* Warp = Warping->FindWarpTarget(AttackWarp.Name);
+	// 外部移除或替换了跟随目标时，不再重新创建这个目标。
+	if (!Warp || !Warp->bFollowComponent)
+	{
+		StopFollowingAttackTarget();
+		AttackWarp = {};
+		return;
+	}
+	const USceneComponent* Point = Warp->Component.Get();
+	if (!Point || !Point->IsRegistered() || !AttackWarp.Target.IsValid() ||
+		!AttackWarp.Target->IsRegistered() || !AttackWarp.Target->IsTargetable())
+	{
+		FreezeAttackTarget();
+		return;
+	}
+
+	// 始终从起手位置量距离，避免攻击者向前移动时把可追击范围一起向前推。
+	const double Now = GetWorld()->GetTimeSeconds();
+	// 出招与首次根运动更新可能在同一帧，期间目标仍可能正常移动。
+	const double Elapsed = Now > AttackWarp.LastSampleTime ? Now - AttackWarp.LastSampleTime : GetWorld()->GetDeltaSeconds();
+	const double MaxStep = MaxTargetFollowSpeed * Elapsed;
+	const FVector Location = Point->GetComponentLocation();
+	if (FVector::DistSquared(Location, AttackWarp.Origin) > FMath::Square(AttackWarp.Range) ||
+		FVector::DistSquared(Location, AttackWarp.LastValidTransform.GetLocation()) > FMath::Square(MaxStep))
+	{
+		FreezeAttackTarget();
+		return;
+	}
+	AttackWarp.LastValidTransform = Warp->GetTargetTrasform();
+	AttackWarp.LastSampleTime = Now;
+}
+
+void AActCharacter::StopFollowingAttackTarget()
+{
+	if (AttackWarp.Target.IsValid()) AttackWarp.Target->OnLocksBroken.RemoveAll(this);
+	AttackWarp.Target.Reset();
+	MotionWarpingComponent->OnPreUpdate.RemoveDynamic(this, &AActCharacter::ValidateAttackTarget);
+}
+
+void AActCharacter::FreezeAttackTarget()
+{
+	// 断锁、瞬移或超距时只冻结这一次攻击。之后即使重新接锁，也不把当前招式拉向新目标。
+	StopFollowingAttackTarget();
+	MotionWarpingComponent->AddOrUpdateWarpTargetFromTransform(AttackWarp.Name, AttackWarp.LastValidTransform);
+}
+
+void AActCharacter::ClearAttackWarp()
+{
+	if (AttackWarp.Name.IsNone()) return;
+	StopFollowingAttackTarget();
+	MotionWarpingComponent->RemoveWarpTarget(AttackWarp.Name);
+	AttackWarp = {};
+}
+
+void AActCharacter::OnActionEnded(const FAbilityEndedData& Ended)
+{
+	// 连段中旧技能的结束通知可能晚于下一招的激活。
+	if (Ended.AbilitySpecHandle == AttackWarp.Ability) ClearAttackWarp();
 }

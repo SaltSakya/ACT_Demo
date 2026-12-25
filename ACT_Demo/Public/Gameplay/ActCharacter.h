@@ -3,12 +3,15 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "GameplayAbilitySpecHandle.h"
 #include "GameplayEffectTypes.h"
 #include "GameFramework/Character.h"
 #include "ActCharacter.generated.h"
 
 class UMotionWarpingComponent;
 class UActLockOnComponent;
+class UActLockTargetComponent;
+struct FAbilityEndedData;
 struct FInputActionValue;
 class UInputAction;
 class UCameraComponent;
@@ -49,19 +52,24 @@ public:
 	FGameplayTagRequirements RequiredIncludeTag;
 	
 	UPROPERTY(BlueprintReadOnly, EditAnywhere, meta = (DisplayName = "输入需求"))
-	EActGameActionInput RequiredInput;
+	EActGameActionInput RequiredInput = EActGameActionInput::None;
 	
 	UPROPERTY(BlueprintReadOnly, EditAnywhere, meta = (DisplayName = "输入事件"))
-	TEnumAsByte<EInputEvent> InputEvent;
+	TEnumAsByte<EInputEvent> InputEvent = IE_Pressed;
 	
 	UPROPERTY(BlueprintReadOnly, EditAnywhere, meta = (DisplayName = "移动需求"))
-	EActGameMovementInputRequirement MovementRequirement;
+	EActGameMovementInputRequirement MovementRequirement = EActGameMovementInputRequirement::None;
 	
 	UPROPERTY(BlueprintReadOnly, EditAnywhere, meta = (DisplayName = "自动索敌"))
-    bool AutoTargeting = false;
+	bool AutoTargeting = false;
 	
-	UPROPERTY(BlueprintReadOnly, EditAnywhere, meta = (DisplayName = "最大索敌范围"))
+	/** 从本次出招位置量起，限制运动扭曲的目标点。 */
+	UPROPERTY(BlueprintReadOnly, EditAnywhere, meta = (DisplayName = "最大索敌范围", ClampMin="0", Units="cm"))
 	float MaxTargetingRange = 500.0f;
+
+	/** 起手时位于此距离内才跟随目标部位，设为 0 时始终使用起手位置快照。 */
+	UPROPERTY(BlueprintReadOnly, EditAnywhere, meta = (DisplayName = "近距离跟随范围", ClampMin="0", Units="cm", EditCondition="AutoTargeting"))
+	float FollowRange = 200.f;
 	
 	UPROPERTY(BlueprintReadOnly, EditAnywhere, meta = (DisplayName = "游戏技能"))
 	TSubclassOf<UGameplayAbility> GameplayAbility;
@@ -90,6 +98,18 @@ class ACT_DEMO_API AActCharacter : public ACharacter
 	TObjectPtr<UActLockOnComponent> LockOnComponent;
 	
 protected:
+	/** 与攻击蒙太奇的 Motion Warping 通知中 Warp Target Name 对应。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="动作|自动索敌")
+	FName WarpTargetName = TEXT("Vault");
+
+	/** 未锁定时，分别以移动方向和角色朝向为中心搜索的水平半角。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="动作|自动索敌", meta=(DisplayName="索敌半角", ClampMin="0", ClampMax="180", Units="deg"))
+	float AttackTargetHalfAngle = 45.f;
+
+	/** 跟随部位的移动速度超过此值时，本招冻结在上一次有效位置。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="动作|自动索敌", meta=(DisplayName="最大目标跟随速度", ClampMin="0", Units="cm/s"))
+	float MaxTargetFollowSpeed = 1200.f;
+
 	/** 移动输入操作 */
 	UPROPERTY(EditAnywhere, Category ="Input")
 	UInputAction* MoveAction;
@@ -130,7 +150,9 @@ public:
 	
 	// Called when the game starts or when spawned
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void UnPossessed() override;
+	virtual void CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult) override;
 
 public:	
 	// Called every frame
@@ -186,6 +208,28 @@ private:
 	
 	UPROPERTY()
 	TObjectPtr<UDataTable> ComboAbilityTable;
+
+	/** 一次出招只选一次目标。冻结后保留静态目标，直到本招结束或被下一招接管。 */
+	struct FAttackWarp
+	{
+		FGameplayAbilitySpecHandle Ability;
+		FName Name;
+		FVector Origin = FVector::ZeroVector;
+		float Range = 0.f;
+		TWeakObjectPtr<UActLockTargetComponent> Target;
+		FTransform LastValidTransform = FTransform::Identity;
+		double LastSampleTime = 0.0;
+	};
+	FAttackWarp AttackWarp;
+
+	void OnActionEnded(const FAbilityEndedData& Ended);
+	void ClearAttackWarp();
+	void StopFollowingAttackTarget();
+	void FreezeAttackTarget();
+	/** 在 UE 读取本帧扭曲目标之前检查跟随条件，阻止瞬移位置参与根运动计算。 */
+	UFUNCTION()
+	void ValidateAttackTarget(UMotionWarpingComponent* Warping);
+
 	UPROPERTY(BlueprintReadOnly, Category="Input", meta = (AllowPrivateAccess = "true", DisplayName = "最近移动输入"))
 	FVector2D CurrentMovementInput = FVector2D::ZeroVector;
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category="Input", meta = (AllowPrivateAccess = "true", DisplayName = "缓存移动输入"))
@@ -208,7 +252,9 @@ protected:
 ///region Utils
 	bool TryActivateAbilityByInput(const EActGameActionInput Input, const EInputEvent InputEvent = IE_Pressed);
 	bool CheckMovementRequirementSatisfied(const EActGameMovementInputRequirement MovementInputRequirement, const FVector2D MovementInput) const;
-	bool ActivateAbilityByActionRowName(const FName RowName);
-	void UpdateMotionWarpingTargeting(const FGameplayAbilityComboTableRow* RowData);
+	FVector GetCameraRelativeDirection(FVector2D MovementInput) const;
+	bool ActivateAbilityByActionRowName(FName RowName, FVector2D MovementInput);
+	/** 技能激活成功后按起手距离选择跟随、固定位置或沿目标方向截断。 */
+	void UpdateMotionWarpingTargeting(FGameplayAbilitySpecHandle Ability, FVector2D MovementInput, float MaxRange, float FollowRange);
 ///endregion
 };
