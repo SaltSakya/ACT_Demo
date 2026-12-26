@@ -617,7 +617,10 @@ void UActLockOnComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	UpdateMarkerTransform(Location);
 	// 角色只在水平面上面向目标。镜头单独从弹簧臂枢轴瞄准锁定点，以便跟踪不同高度的部位。
 	const FVector FlatDirection(ToPoint.X, ToPoint.Y, 0);
-	if (!FlatDirection.IsNearlyZero()) Character->SetActorRotation(FlatDirection.Rotation());
+	const FVector CharacterForward = Character->GetActorForwardVector();
+	const FVector CharacterForwardXY(CharacterForward.X, CharacterForward.Y, 0);
+	if (!FlatDirection.IsNearlyZero()) Character->SetActorRotation(FVector::SlerpVectorToDirection(CharacterForwardXY, FlatDirection, FaceToTargetSpeed * DeltaTime).Rotation());
+	//if (!FlatDirection.IsNearlyZero()) Character->SetActorRotation(FlatDirection.Rotation());
 	const FVector Pivot = Boom->GetComponentLocation() + Boom->TargetOffset;
 	FRotator Aim = (Location - Pivot).Rotation();
 	AController* Controller = Character->GetController();

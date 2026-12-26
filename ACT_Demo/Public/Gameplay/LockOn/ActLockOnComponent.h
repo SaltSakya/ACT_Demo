@@ -82,6 +82,9 @@ private:
 	/** 选点和维持锁定共用的最大距离，从角色原点量到锁定点，单位为厘米。 */
 	UPROPERTY(EditAnywhere, Category="锁定机制", meta=(ClampMin="1", Units="cm", DisplayName="锁定范围"))
 	float LockRange = 2000.f;
+	/** 旋转看向目标的速度 */
+	UPROPERTY(EditAnywhere, Category="锁定机制", meta=(ClampMin="0.01", DisplayName="看向目标速度"))
+	float FaceToTargetSpeed = 10.f;
 	/** 允许视线连续受阻的秒数，中途恢复可见会重新计时。 */
 	UPROPERTY(EditAnywhere, Category="锁定机制", meta=(ClampMin="0", Units="s", DisplayName="遮挡脱锁超时", ToolTip="当锁定目标被遮挡时，经过该时间后将自动脱锁"))
 	float OcclusionGrace = 0.6f;
