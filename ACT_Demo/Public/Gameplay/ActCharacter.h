@@ -3,15 +3,18 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "AbilitySystemInterface.h"
 #include "GameplayAbilitySpecHandle.h"
 #include "GameplayEffectTypes.h"
 #include "GameFramework/Character.h"
 #include "ActCharacter.generated.h"
 
 class UMotionWarpingComponent;
+class UActAttributeSet;
 class UActLockOnComponent;
 class UActLockTargetComponent;
 struct FAbilityEndedData;
+struct FOnAttributeChangeData;
 struct FInputActionValue;
 class UInputAction;
 class UCameraComponent;
@@ -76,7 +79,7 @@ public:
 };
 
 UCLASS()
-class ACT_DEMO_API AActCharacter : public ACharacter
+class ACT_DEMO_API AActCharacter : public ACharacter, public IAbilitySystemInterface
 {
 	GENERATED_BODY()
 	
@@ -93,6 +96,9 @@ class ACT_DEMO_API AActCharacter : public ACharacter
 	
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta = (AllowPrivateAccess = "true", DisplayName="技能系统组件"))
 	TObjectPtr<UAbilitySystemComponent> AbilitySystemComponent;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="角色属性", meta=(AllowPrivateAccess="true", DisplayName="角色属性集"))
+	TObjectPtr<UActAttributeSet> Attributes;
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components", meta=(AllowPrivateAccess="true", DisplayName="锁定组件"))
 	TObjectPtr<UActLockOnComponent> LockOnComponent;
@@ -155,6 +161,8 @@ protected:
 public:
 	// Sets default values for this character's properties
 	AActCharacter();
+	virtual UAbilitySystemComponent* GetAbilitySystemComponent() const override { return AbilitySystemComponent.Get(); }
+	virtual void PostInitializeComponents() override;
 	
 	// Called when the game starts or when spawned
 	virtual void BeginPlay() override;
@@ -210,6 +218,10 @@ public:
 	virtual void DoDefence(const EInputEvent InputEvent);
 
 private:
+	/** 将 GAS 聚合后的当前移速同步给角色移动组件。 */
+	void OnMoveSpeedChanged(const FOnAttributeChangeData& Change);
+	FDelegateHandle MoveSpeedChangedHandle;
+
 	const FGameplayTag InputCollectingTag = FGameplayTag::RequestGameplayTag(FName("ActGame.State.InputCollecting"));
 	const FGameplayTag RecoveringTag = FGameplayTag::RequestGameplayTag(FName("ActGame.State.Recovering"));
 	const FGameplayTag ActionTag = FGameplayTag::RequestGameplayTag(FName("ActGame.Action"));
@@ -246,8 +258,6 @@ private:
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category="Input", meta = (AllowPrivateAccess = "true", DisplayName = "缓存输入"))
 	EActGameActionInput CachedActionInput = EActGameActionInput::None;
 	
-public:
-	TObjectPtr<UAbilitySystemComponent> GetAbilitySystemComponent() const { return AbilitySystemComponent; }
 protected:
 	UFUNCTION(BlueprintCallable, Category="ActUtils")
 	FName GetActionAbility(const EActGameActionInput Input, const EInputEvent InputEvent = IE_Pressed, const FVector2D MovementInput = FVector2D::ZeroVector) const;

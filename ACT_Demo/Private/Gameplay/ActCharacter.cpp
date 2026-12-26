@@ -11,6 +11,7 @@
 #include "Components/CapsuleComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/SpringArmComponent.h"
+#include "Gameplay/GAS/ActAttributeSet.h"
 #include "Gameplay/LockOn/ActLockOnComponent.h"
 #include "Gameplay/LockOn/ActLockTargetComponent.h"
 
@@ -47,6 +48,8 @@ AActCharacter::AActCharacter()
 	
 	// ASC
 	AbilitySystemComponent = CreateDefaultSubobject<UAbilitySystemComponent>(TEXT("AbilitySystemComponent"));
+	// ASC 在 InitializeComponent 中自动注册角色持有的属性集子对象。
+	Attributes = CreateDefaultSubobject<UActAttributeSet>(TEXT("ActAttributes"));
 	AbilitySystemComponent->RegisterGameplayTagEvent(InputCollectingTag, EGameplayTagEventType::NewOrRemoved).AddUObject(this, &AActCharacter::OnInputCollectingStateChanged);
 
 	// set the player tag
@@ -54,19 +57,39 @@ AActCharacter::AActCharacter()
 
 }
 
-// Called when the game starts or when spawned
+void AActCharacter::PostInitializeComponents()
+{
+	Super::PostInitializeComponents();
+
+	// 此时蓝图对 MaxWalkSpeed 的配置已经生效。只在初始化时读取一次，后续由 GE 驱动。
+	if (HasAuthority())
+	{
+		Attributes->SetMoveSpeed(GetCharacterMovement()->MaxWalkSpeed);
+	}
+}
+
 void AActCharacter::BeginPlay()
 {
 	LockOnComponent->InitializeRig(FollowCamera, CameraBoom);
 	AbilitySystemComponent->OnAbilityEnded.AddUObject(this, &AActCharacter::OnActionEnded);
+	MoveSpeedChangedHandle = AbilitySystemComponent->GetGameplayAttributeValueChangeDelegate(
+		UActAttributeSet::GetMoveSpeedAttribute()).AddUObject(this, &AActCharacter::OnMoveSpeedChanged);
+	GetCharacterMovement()->MaxWalkSpeed = Attributes->GetMoveSpeed();
 	Super::BeginPlay();
 }
 
 void AActCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	AbilitySystemComponent->GetGameplayAttributeValueChangeDelegate(
+		UActAttributeSet::GetMoveSpeedAttribute()).Remove(MoveSpeedChangedHandle);
 	AbilitySystemComponent->OnAbilityEnded.RemoveAll(this);
 	ClearAttackWarp();
 	Super::EndPlay(EndPlayReason);
+}
+
+void AActCharacter::OnMoveSpeedChanged(const FOnAttributeChangeData& Change)
+{
+	GetCharacterMovement()->MaxWalkSpeed = Change.NewValue;
 }
 
 void AActCharacter::UnPossessed()
