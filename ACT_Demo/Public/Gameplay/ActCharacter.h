@@ -7,6 +7,7 @@
 #include "GameplayAbilitySpecHandle.h"
 #include "GameplayEffectTypes.h"
 #include "GameFramework/Character.h"
+#include "Gameplay/Damage/ActDamageable.h"
 #include "ActCharacter.generated.h"
 
 class UMotionWarpingComponent;
@@ -79,7 +80,7 @@ public:
 };
 
 UCLASS()
-class ACT_DEMO_API AActCharacter : public ACharacter, public IAbilitySystemInterface
+class ACT_DEMO_API AActCharacter : public ACharacter, public IAbilitySystemInterface, public IActDamageable
 {
 	GENERATED_BODY()
 	
@@ -162,6 +163,7 @@ public:
 	// Sets default values for this character's properties
 	AActCharacter();
 	virtual UAbilitySystemComponent* GetAbilitySystemComponent() const override { return AbilitySystemComponent.Get(); }
+	virtual FActDamageResult ReceiveDamage_Implementation(const FActDamageInfo& DamageInfo) override;
 	virtual void PostInitializeComponents() override;
 	
 	// Called when the game starts or when spawned

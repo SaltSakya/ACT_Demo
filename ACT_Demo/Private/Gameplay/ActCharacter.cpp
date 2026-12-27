@@ -57,6 +57,12 @@ AActCharacter::AActCharacter()
 
 }
 
+FActDamageResult AActCharacter::ReceiveDamage_Implementation(const FActDamageInfo& DamageInfo)
+{
+	// 预留受击结算入口，暂不修改角色属性。
+	return {};
+}
+
 void AActCharacter::PostInitializeComponents()
 {
 	Super::PostInitializeComponents();
