@@ -4,9 +4,12 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Gameplay/GAS/ActAttributeSet.h"
 #include "Gameplay/LockOn/ActLockTargetComponent.h"
+#include "Gameplay/Monster/ActMonsterComponent.h"
 
 AActMonster::AActMonster()
 {
+	MonsterComponent = CreateDefaultSubobject<UActMonsterComponent>(TEXT("MonsterComponent"));
+
 	// ASC 初始化时会将怪物设为 Owner 和 Avatar，并注册同一 Actor 下的属性集。
 	AbilitySystemComponent = CreateDefaultSubobject<UAbilitySystemComponent>(TEXT("AbilitySystemComponent"));
 	Attributes = CreateDefaultSubobject<UActAttributeSet>(TEXT("ActAttributes"));
